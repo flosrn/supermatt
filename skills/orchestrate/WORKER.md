@@ -25,7 +25,7 @@ For Cursor, read the current session's authoritative model ID into ACTIVE_MODEL 
 
 OMP sessions use this phase by tier table, with effort passed as OMP thinking, through the OmniRoute gateway. Opus writes and refactors; Sol reviews `light` and `standard` work; Astra reviews `heavy` work, so the review reads the code from another model family.
 
-Pass these exact handles as MODEL: Opus is `omniroute/opus-5.5`, Sol is `omniroute-oai/sol-6.1`, and Astra is `omniroute-oai/astra-6`.
+Pass these exact handles as MODEL: Opus is `omniroute/opus-5.5`, Sol is `omniroute-oai/sol-6.2`, and Astra is `omniroute-oai/astra-6.2`.
 
 | Phase | light | standard | heavy |
 |---|---|---|---|
