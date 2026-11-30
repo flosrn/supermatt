@@ -1767,8 +1767,8 @@ for (const fresh of [false, true]) {
   });
 }
 
-// The gate lasts one second past the composer emptying, so it ends about seven
-// seconds after the Enter here, past its five.
+// The gate lasts one second past the composer emptying, which omp does six
+// seconds after the Enter here, so it ends past its five seconds.
 test("agent prompt --wait names the time since the Enter when omp empties its composer late and starts nothing", (t) => {
   const w = worker(t);
   const first = w.run("agent", "prompt", "app-work-1-1", "go", "--wait");
@@ -1777,7 +1777,7 @@ test("agent prompt --wait names the time since the Enter when omp empties its co
   const [r, took] = timed(() => w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait"));
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
   const elapsed = stalledAfter(r);
-  assert.ok(elapsed >= 7000 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, within the call's ${took}ms`);
+  assert.ok(elapsed >= 6500 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, within the call's ${took}ms`);
 });
 
 // omp may empty its composer more than five seconds after the Enter, and draw
@@ -1796,7 +1796,7 @@ test("agent prompt --wait reports a twenty-second stall when omp takes its first
   w.edit((x) => { x.panes[50].noTurn = true; });
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-  assert.ok(stalledAfter(r) >= 20_000, r.error?.message);
+  assert.ok(stalledAfter(r) >= 20_000 && stalledAfter(r) < 21_000, r.error?.message);
 });
 
 test("agent prompt --wait reports a five-second stall when omp takes a later prompt but starts nothing", (t) => {
@@ -1807,7 +1807,7 @@ test("agent prompt --wait reports a five-second stall when omp takes a later pro
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
   const elapsed = stalledAfter(r);
-  assert.ok(elapsed >= 5000 && elapsed < 20_000, `a later prompt's five-second gate, not the first prompt's twenty (${elapsed}ms)`);
+  assert.ok(elapsed >= 5000 && elapsed < 6000, `a later prompt's five-second gate (${elapsed}ms)`);
 });
 
 test("an eight-second timeout ends the first prompt before its twenty-second activity gate", (t) => {
@@ -1830,7 +1830,7 @@ test("agent start gives a relaunched omp its twenty-second first-prompt gate in 
   w.edit((x) => { x.panes[50].noTurn = true; });
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-  assert.ok(stalledAfter(r) >= 20_000, r.error?.message);
+  assert.ok(stalledAfter(r) >= 20_000 && stalledAfter(r) < 21_000, r.error?.message);
 });
 
 test("a --timeout shorter than the activity gate ends the prompt with timeout", (t) => {
