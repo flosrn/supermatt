@@ -730,6 +730,7 @@ const commands = {
     }
     if (!pasted.composer) throw new Failure("agent_prompt_stalled", `agent ${who} showed no paste in its composer within ${ECHO_MAX_MS}ms; ${PASTE_UNSEEN}`);
     tern("send", agent.pane_id, "keys", "Enter");
+    const entered = Date.now();
     // An emptied composer means omp took the prompt. A dialog or an exit right
     // after the Enter means the same: the composer was gone or empty for it.
     let sent;
@@ -743,13 +744,14 @@ const commands = {
     if (first) writeJson(promptedFile(before.log), true);
     if (!flags.wait) return { agent };
     // Herdr's gate: a prompt sent to an agent that is not working must show
-    // activity within five seconds, or it probably never landed; the first
-    // prompt omp takes gets FIRST_PROMPT_GATE_MS. A user message or skill
-    // command card in the chat counts too, since a short turn can start and end
-    // within frames omp held back.
+    // activity within five seconds of the Enter, or it probably never landed;
+    // the first prompt omp takes gets FIRST_PROMPT_GATE_MS. It counts from the
+    // Enter because the reads in between may wait out a hold. A user message or
+    // skill command card in the chat counts too, since a short turn can start
+    // and end within frames omp held back.
     if (agent.agent_status !== "working") {
       const gateMs = first ? FIRST_PROMPT_GATE_MS : PROMPT_GATE_MS;
-      const gate = Math.min(deadline ?? Infinity, Date.now() + gateMs);
+      const gate = Math.min(deadline ?? Infinity, entered + gateMs);
       try {
         poll(gate, () => {
           const now = current(agent);
