@@ -12,8 +12,8 @@ const DIR = process.env.SUPERMATT_TERN_HERDR_DIR || join(tmpdir(), "supermatt-te
 const NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
 // omp shows a paste in its composer, and empties the composer on Enter, within
-// about 50ms (measured), but right after a turn it has taken five seconds; these
-// bound the two waits, past any frames omp holds back.
+// about 50ms, right after a turn too (measured on omp 19.3.0); these bound the
+// two waits, past any frames omp holds back.
 const ECHO_MAX_MS = 10_000;
 const SUBMIT_MAX_MS = 10_000;
 // The activity gate of `agent prompt --wait`. omp started by `agent start` takes
@@ -140,13 +140,16 @@ function dropLog(log) {
 // written since, and a message cut off mid-write is read whole later.
 //
 // The log holds no acknowledgement and no time. omp holds back its frames
-// while two are unacknowledged, and Tern acknowledges only frames a window
-// draws, so a pane out of sight (another tab, or a pane opened in one) gets its
-// frames late: omp sends what it held once its oldest unacknowledged frame is
-// five seconds old (measured). The replay stamps each frame with the log's
-// modification time when it first reads it, never earlier than omp sent it, so
-// omp can hold frames back only while a surface has two frames stamped within
-// that window, and `view` then waits until omp has sent them.
+// while two are unacknowledged, and sends what it held once its oldest
+// unacknowledged frame is five seconds old (measured). Tern 0.9.39 was
+// measured acknowledging the frames of a pane in a tab out of sight, but the
+// shim cannot see acknowledgements, so it allows for a Tern that sends none.
+// The replay stamps each frame with the log's modification time when it first
+// reads it, never earlier than omp sent it, so omp can hold frames back only
+// while a surface has two frames stamped within that window. It also keeps
+// where each frame starts in the log and the size of its body: a frame omp
+// starts writing after a read began carries every change omp held before it,
+// so `view` waits for one such frame per surface that may hold some.
 
 const SESSION_REGIONS = new Set(["dock", "layer"]);
 const SCREEN_REGIONS = new Set(["main", "dock", "layer"]);
@@ -154,10 +157,16 @@ const PROMPT_CARDS = new Set(["omp.user", "omp.skill"]);
 const CREDITS = 2;
 const ACK_TIMEOUT_MS = 5000;
 const FLUSH_MARGIN_MS = 250;
-const REPLAY_VERSION = 5;
+const REPLAY_VERSION = 6;
+// Half of omp's 24 MiB frame limit (MAX_FRAME_BYTES). omp sends a larger
+// reconciliation as several frames, and any of them may carry changes made
+// before the read began; the log does not mark them, so a frame this large,
+// or the one after it, proves nothing about what omp still holds.
+const SPLIT_BYTES = 12 * 1024 * 1024;
 
 // A surface kept from the log: its id, the nodes of its regions kept, and the
-// stamps of the last CREDITS frames omp sent it.
+// last CREDITS frames omp sent it, each as `{ at, from, bytes }`: its stamp,
+// the log offset of its first byte, and the size of its reassembled body.
 const newSurface = (sf) => ({ sf, nodes: {}, sent: [] });
 
 function surface(log) {
@@ -170,7 +179,7 @@ function surface(log) {
     if (size > doc.offset) {
       const bytes = Buffer.alloc(size - doc.offset);
       readSync(fd, bytes, 0, bytes.length, doc.offset);
-      const read = readMessages(doc, bytes, mtimeMs);
+      const read = readMessages(doc, bytes, doc.offset, mtimeMs);
       if (read > 0) {
         doc.offset += read;
         writeJson(replayFile(log), doc);
@@ -190,12 +199,12 @@ const APC_START = Buffer.of(ESC, 0x5f);
 const ST_FINAL = 0x5c;
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
 
-// Replays the Surface Protocol messages in `bytes` and returns how many bytes
-// it read whole: all of them, or up to an APC string still being written. An
-// APC string ends at the next ESC, as in a terminal: `ESC \` terminates it, any
-// other escape aborts it. Bytes outside APC strings, and APC strings other
-// than `tsp`, change nothing.
-function readMessages(doc, bytes, stamp) {
+// Replays the Surface Protocol messages in `bytes`, read from log offset
+// `base`, and returns how many bytes it read whole: all of them, or up to an
+// APC string still being written. An APC string ends at the next ESC, as in a
+// terminal: `ESC \` terminates it, any other escape aborts it. Bytes outside
+// APC strings, and APC strings other than `tsp`, change nothing.
+function readMessages(doc, bytes, base, stamp) {
   let at = 0;
   for (;;) {
     const start = bytes.indexOf(APC_START, at);
@@ -208,13 +217,14 @@ function readMessages(doc, bytes, stamp) {
     }
     at = end + 2;
     const payload = bytes.toString("utf8", start + APC_START.length, end);
-    if (payload.startsWith("tsp;")) receive(doc, payload.slice(4), stamp);
+    if (payload.startsWith("tsp;")) receive(doc, payload.slice(4), base + start, stamp);
   }
 }
 
-// One `tsp` payload, `<verb> [; key=value]* ; <body>`: replays its message, or
-// keeps a chunk until the last chunk of its message arrives.
-function receive(doc, payload, stamp) {
+// One `tsp` payload starting at log offset `from`, `<verb> [; key=value]* ;
+// <body>`: replays its message, or keeps a chunk, with where its message
+// starts, until the last chunk of its message arrives.
+function receive(doc, payload, from, stamp) {
   const semi = payload.indexOf(";");
   if (semi <= 0) return;
   const verb = payload.slice(0, semi);
@@ -225,17 +235,18 @@ function receive(doc, payload, stamp) {
     body = body.slice(m[0].length);
   }
   if (params.c !== undefined) {
-    doc.chunks[params.c] = (doc.chunks[params.c] ?? "") + body;
+    const chunks = (doc.chunks[params.c] ??= { from, body: "" });
+    chunks.body += body;
     if (params.m === "1") return;
-    body = doc.chunks[params.c];
+    ({ from, body } = chunks);
     delete doc.chunks[params.c];
   }
   let message;
   try { message = JSON.parse(body); } catch { return; }
-  if (message && typeof message === "object") replay(doc, verb, message, stamp);
+  if (message && typeof message === "object") replay(doc, verb, message, { at: stamp, from, bytes: Buffer.byteLength(body) });
 }
 
-function replay(doc, verb, body, stamp) {
+function replay(doc, verb, body, frame) {
   const target = body.sf === doc.session?.sf ? doc.session : doc.screens[body.sf];
   if (verb === "o") {
     if (body.mode === "screen") doc.screens[body.id] = newSurface(body.id);
@@ -254,16 +265,28 @@ function replay(doc, verb, body, stamp) {
         apply(target, SESSION_REGIONS, op);
       }
     }
-    target.sent = [...target.sent, stamp].slice(-CREDITS);
+    target.sent = [...target.sent, frame].slice(-CREDITS);
   }
 }
 
 const surfacesOf = (doc) => [doc.session, ...Object.values(doc.screens)].filter(Boolean);
 
-// Whether omp may still hold frames back for one of its surfaces.
-function held(doc, now) {
-  return doc.open && surfacesOf(doc).some((s) => s.sent.length >= CREDITS && now < s.sent[0] + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS);
+// Whether omp may still hold frames back for surface `s`: its last CREDITS
+// frames were sent within the time omp holds them.
+const holding = (s, now) => s.sent.length >= CREDITS && now < s.sent[0].at + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS;
+// Whether the last frame of `s` started at or past log offset `since`, so it
+// carries what omp held before it: neither it nor the frame before it is
+// large enough to be part of a split reconciliation.
+function caughtUp(s, since) {
+  const [before, last] = s.sent.slice(-2);
+  return last.from >= since && last.bytes < SPLIT_BYTES && before.bytes < SPLIT_BYTES;
 }
+// Whether a surface of `doc` may still hold frames back that omp has sent no
+// frame for since log offset `since`.
+function held(doc, now, since) {
+  return doc.open && surfacesOf(doc).some((s) => holding(s, now) && !caughtUp(s, since));
+}
+const sizeOf = (log) => { try { return statSync(log).size; } catch { return 0; } };
 
 // Applies one frame op to the nodes kept of `surface`: the subtrees of its
 // `regions`, and nothing else.
@@ -326,15 +349,18 @@ function* visible(nodes, id) {
 // (omp.editor.<kind>), a sheet in the layer (omp.overlay.<name>, such as the
 // plan review), or a full-screen surface. Working: the working row, or a
 // composer that cannot take a prompt yet. Idle: a sendable composer alone. A
-// closed session surface is an omp on its way out. It waits for frames omp
-// holds back, but at most ACK_TIMEOUT_MS + FLUSH_MARGIN_MS from the call: the
-// frames held then reach the log by that time, so the view is never older
-// than the call, and a worker that keeps drawing out of sight cannot hold the
-// read for longer. A log quiet that long is read at once.
-function view(log) {
+// closed session surface is an omp on its way out. For each surface that may
+// hold frames back, it waits for a frame omp starts writing after the call,
+// which carries what it held; a frame cut off mid-write when the call began
+// does not count, since omp reconciled it earlier. It waits at most
+// ACK_TIMEOUT_MS + FLUSH_MARGIN_MS from the call, since the frames held then
+// reach the log by that time, or until `until` when that comes first. A log
+// quiet that long is read at once.
+function view(log, until = Infinity) {
+  const since = sizeOf(log);
   let doc = surface(log);
-  const giveUp = Date.now() + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS;
-  while (doc && held(doc, Date.now()) && Date.now() < giveUp) {
+  const giveUp = Math.min(Date.now() + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS, until);
+  while (doc && held(doc, Date.now(), since) && Date.now() < giveUp) {
     sleep(50);
     doc = surface(log);
   }
@@ -435,11 +461,12 @@ const PROCESS_QUERY_FAILED = Symbol("process query failed");
 
 // The agent in a pane right now, or undefined when its foreground is not omp.
 // An omp `agent start` launched is read from its write log (`log`, or the one
-// its name holds); any other omp, the orchestrator's own pane among
-// them, only from Tern's working flag. A pane the fresh inspect after a failed
-// process query no longer shows is dropped from `snap` too, so the caller treats
-// it as absent from inspect and keeps its name.
-function agentIn(pane, snap = snapshot(), log) {
+// its name holds), waiting for held frames until `until` at most; any other
+// omp, the orchestrator's own pane among them, only from Tern's working flag.
+// A pane the fresh inspect after a failed process query no longer shows is
+// dropped from `snap` too, so the caller treats it as absent from inspect and
+// keeps its name.
+function agentIn(pane, snap = snapshot(), log, until) {
   const info = snap.panes.get(pane);
   if (!info) return undefined;
   let fg;
@@ -451,7 +478,7 @@ function agentIn(pane, snap = snapshot(), log) {
   }
   if (!isOmp(fg)) return undefined;
   const named = names().find((n) => n.pane === pane && n.pid === fg.pid);
-  const surfaceView = log || named?.log ? view(log || named.log) : undefined;
+  const surfaceView = log || named?.log ? view(log || named.log, until) : undefined;
   const meta = readJson(metaFile(pane));
   const agent = {
     agent: "omp",
@@ -764,7 +791,7 @@ const commands = {
           return ["working", "blocked"].includes(now.agent_status) || now[SURFACE].prompts > before.prompts ? true : undefined;
         }, deadline ?? Infinity);
       } catch (e) {
-        if (e.code === "timeout" && Date.now() < (deadline ?? Infinity)) throw new Failure("agent_prompt_stalled", `agent ${who} showed no activity within ${gateMs}ms of the prompt`);
+        if (e.code === "timeout" && Date.now() < (deadline ?? Infinity)) throw new Failure("agent_prompt_stalled", `agent ${who} showed no activity within ${Date.now() - entered}ms of the prompt`);
         throw withNote(e, PASTE_UNSEEN);
       }
     }
@@ -805,13 +832,14 @@ const commands = {
     const keys = positional.slice(1).map(ternKey);
     tern("send", agent.pane_id, "keys", ...keys);
     // The log shows a key's effect some 40ms after it lands; returning first
-    // would let the next wait read the closed dialog as blocked.
+    // would let the next wait read the closed dialog as blocked. Each read
+    // stops waiting for held frames at the same one-second deadline.
     if (agent.agent_status === "blocked") {
       const end = Date.now() + 1000;
       // The keys have landed by now: a worker the answer left stateless, or an
       // omp the answer ended, is the next call's to report.
       try {
-        while (Date.now() < end && current(agent).agent_status === "blocked") sleep(50);
+        while (Date.now() < end && current(agent, end).agent_status === "blocked") sleep(50);
       } catch (e) {
         if (!e[PROCESS_QUERY_FAILED] && e.code !== "agent_state_hidden" && e.code !== "agent_not_found") throw e;
       }
@@ -835,17 +863,17 @@ function deadlineOf(timeout) {
   return n === undefined ? undefined : Date.now() + n;
 }
 
-// The same agent, read again. It fails once that omp process has left the pane
-// or closed its surface.
-function reread(agent) {
-  const now = agentIn(agent.pane_id);
+// The same agent, read again, waiting for held frames until `until` at most.
+// It fails once that omp process has left the pane or closed its surface.
+function reread(agent, until) {
+  const now = agentIn(agent.pane_id, undefined, undefined, until);
   if (!now || now.pid !== agent.pid || now[SURFACE]?.status === "exited") throw exited(agent);
   return agent.name ? { ...now, name: agent.name } : now;
 }
 // As `reread`, and it also fails once the worker stops showing its state, since
 // no wait could then settle.
-function current(agent) {
-  const now = reread(agent);
+function current(agent, until) {
+  const now = reread(agent, until);
   if (now.agent_status === "unknown") throw stateHidden(now);
   return now;
 }

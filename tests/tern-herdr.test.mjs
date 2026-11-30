@@ -303,6 +303,7 @@ function world(t, panes, extra = {}) {
   const env = { PATH: `${dir}:${process.env.PATH}`, FAKE_TERN_WORLD: file, SUPERMATT_TERN_HERDR_DIR: stateDir, TERN_PANE: "13", ...testEnv };
   const read = () => JSON.parse(readFileSync(file, "utf8"));
   return {
+    dir,
     stateDir,
     run(...args) {
       const r = spawnSync(process.execPath, [...(fakeTime ? ["--require", clockModule] : []), cli, ...args], { env, encoding: "utf8", timeout: 20_000 });
@@ -329,9 +330,10 @@ function world(t, panes, extra = {}) {
     message(pane, verb, body) {
       appendLog(read().panes[pane].omp.log, apc(verb, body));
     },
-    // Appends bytes as they are, such as terminal output.
-    raw(pane, text) {
-      appendLog(read().panes[pane].omp.log, text);
+    // Appends bytes as they are, such as terminal output; `fresh` leaves the
+    // log's time as the append sets it.
+    raw(pane, text, { fresh = false } = {}) {
+      appendLog(read().panes[pane].omp.log, text, fresh);
     },
     log: (pane) => read().panes[pane].omp.log,
   };
@@ -944,8 +946,28 @@ function flushLater(w, after, ops, { sf = "s:1", every = 0 } = {}) {
   const repeat = every ? `const t = setInterval(() => { try { ${append}; } catch { clearInterval(t); } }, ${every}); setTimeout(() => clearInterval(t), 12_000);` : "";
   spawn(process.execPath, ["-e", `setTimeout(() => { ${append}; ${repeat} }, ${after})`], { detached: true, stdio: "ignore" }).unref();
 }
+// Appends each `[after, text]` of `steps` to the write log `after` ms from now,
+// leaving the log's time as the append sets it. The texts go through files, so
+// one may be larger than a command line.
+function appendLater(w, steps) {
+  const timers = steps.map(([after, text], i) => {
+    const file = join(w.dir, `later-${process.hrtime.bigint()}-${i}`);
+    writeFileSync(file, text);
+    return `setTimeout(() => fs.appendFileSync(${JSON.stringify(w.log(50))}, fs.readFileSync(${JSON.stringify(file)})), ${after});`;
+  });
+  spawn(process.execPath, ["-e", `const fs = require("node:fs"); ${timers.join(" ")}`], { detached: true, stdio: "ignore" }).unref();
+}
 const timed = (fn) => { const started = Date.now(); const value = fn(); return [value, Date.now() - started]; };
 const WORKING = [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]];
+// Half of omp's 24 MiB frame limit: a reconciliation that large may go out
+// split into several frames, any of which may carry changes older than the read.
+const SPLIT_BYTES = 12 * 1024 * 1024;
+// A frame whose body is exactly SPLIT_BYTES, in one APC string, that changes
+// nothing the shim keeps.
+function splitSizedFrame() {
+  const body = (pad) => JSON.stringify({ sf: "s:1", s: 98, ops: [["set", "nowhere", { pad }]] });
+  return `\x1b_tsp;f;${body("x".repeat(SPLIT_BYTES - body("").length))}\x1b\\`;
+}
 
 // omp sends no more than two frames Tern has not acknowledged; a pane out of
 // sight acknowledges none, and omp sends what it held five seconds after the
@@ -962,15 +984,66 @@ test("a read reports the frames omp holds back while its pane is out of sight, t
 });
 
 // While omp keeps drawing in a pane out of sight, its log keeps growing past
-// the end of the read: here, a frame every half second.
-test("a read of a worker that keeps drawing out of sight returns within one hold", (t) => {
+// the end of the read: here, a frame every half second. A frame omp starts
+// writing after the read began carries every change it held before it.
+test("a read of a worker that keeps drawing out of sight returns at its next frame", (t) => {
   const w = worker(t);
   w.frame(50, WORKING, { fresh: true });
   w.frame(50, [], { fresh: true });
   flushLater(w, 500, [], { every: 500 });
   const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
   assert.equal(r.json?.result.agent.agent_status, "working", r.stderr);
-  assert.ok(took >= 5000 && took < 8000, `the read waited out one hold, not every later one (${took}ms)`);
+  assert.ok(took < 1500, `the read ended at the next frame, not a whole hold later (${took}ms)`);
+});
+
+test("a read ends at the first frame omp writes after it began, though the log stays quiet after it", (t) => {
+  const w = worker(t);
+  w.frame(50, WORKING, { fresh: true });
+  w.frame(50, [], { fresh: true });
+  appendLater(w, [[1000, apc("f", { sf: "s:1", s: 99, ops: DIALOG })]]);
+  const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
+  assert.equal(r.json?.result.agent.agent_status, "blocked", r.stderr);
+  assert.ok(took < 3000, `the read ended at that frame, not at the end of the hold (${took}ms)`);
+});
+
+test("a frame omp began writing before the read does not end the wait for the frames it holds", (t) => {
+  const w = worker(t);
+  w.frame(50, WORKING, { fresh: true });
+  w.frame(50, [], { fresh: true });
+  // A frame in chunks, cut inside its first chunk: the rest lands during the read.
+  const cut = apc("f", { sf: "s:1", s: 98, ops: [["set", "nowhere", { pad: "x".repeat(100) }]] });
+  const at = cut.indexOf("\x1b_") + 20;
+  w.raw(50, cut.slice(0, at), { fresh: true });
+  appendLater(w, [[500, cut.slice(at)], [2500, apc("f", { sf: "s:1", s: 99, ops: DIALOG })]]);
+  const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
+  assert.equal(r.json?.result.agent.agent_status, "blocked", r.stderr);
+  assert.ok(took >= 2000, `the read waited for a frame begun after it (${took}ms)`);
+});
+
+// Here the 12 MiB frame lands first, then a small one right after it: neither
+// ends the wait.
+test("a held surface whose fresh frame, or the frame before it, holds 12 MiB or more waits out the hold", (t) => {
+  const w = worker(t);
+  w.frame(50, WORKING, { fresh: true });
+  w.frame(50, [], { fresh: true });
+  appendLater(w, [[500, splitSizedFrame()], [2500, apc("f", { sf: "s:1", s: 99, ops: DIALOG })]]);
+  const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
+  assert.equal(r.json?.result.agent.agent_status, "blocked", r.stderr);
+  assert.ok(took >= 4500, `the read waited out the hold (${took}ms)`);
+});
+
+test("a read waits until both a held session surface and a held full-screen surface send a fresh frame", (t) => {
+  const w = worker(t);
+  w.edit((x) => { x.panes[50].screen = ""; });
+  w.message(50, "o", { id: "s:2", mode: "screen", role: "omp.session" });
+  w.frame(50, [["add", "main", "s:2", null, { id: "main", k: "col", c: [{ id: "w", k: "md", p: { text: "Loading" } }] }]], { sf: "s:2", fresh: true });
+  w.frame(50, [], { sf: "s:2", fresh: true });
+  w.frame(50, [], { fresh: true });
+  w.frame(50, [], { fresh: true });
+  appendLater(w, [[500, apc("f", { sf: "s:1", s: 98, ops: [] })], [2500, apc("f", { sf: "s:2", s: 99, ops: [["set", "w", { text: "Pick a provider" }]] })]]);
+  const [r, took] = timed(() => w.run("agent", "read", "app-work-1-1", "--source", "visible"));
+  assert.equal(r.stdout, "Pick a provider\n");
+  assert.ok(took >= 2000, `the read waited for the full-screen surface's frame (${took}ms)`);
 });
 
 test("a read of a log quiet for longer than omp holds frames back returns without waiting", (t) => {
@@ -1077,6 +1150,27 @@ test("send-keys succeeds when the dialog it answers leaves the surface suspended
   const r = w.run("agent", "send-keys", "app-work-1-1", "enter");
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(r.json.result.keys, ["Enter"]);
+});
+
+test("send-keys on a blocked worker that keeps drawing returns within about a second of its keys", (t) => {
+  const w = worker(t);
+  w.edit((x) => { x.panes[50].states = ["blocked"]; });
+  assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
+  flushLater(w, 0, [], { every: 500 });
+  const [r, took] = timed(() => w.run("agent", "send-keys", "app-work-1-1", "down"));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(took < 1500, `send-keys returned within its one second (${took}ms)`);
+});
+
+// The two keys' frames are recent, so omp may hold more behind them, and none follows.
+test("send-keys on a blocked worker stops waiting for held frames at its one-second deadline", (t) => {
+  const w = worker(t);
+  w.edit((x) => { x.panes[50].states = ["blocked"]; });
+  assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
+  w.edit((x) => { x.panes[50].omp.fresh = true; });
+  const [r, took] = timed(() => w.run("agent", "send-keys", "app-work-1-1", "down", "down"));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(took < 1500, `send-keys returned within its one second (${took}ms)`);
 });
 
 // TERN.md's Setup gates the run on these two answers.
@@ -1647,8 +1741,9 @@ test("agent prompt --wait reads a later skill turn that ended before its first r
 });
 
 // With the log's real time, omp's paste and Enter frames are two recent frames,
-// so the reads after the Enter wait out a hold in any pane; the gate still ends
-// five seconds after the Enter, or one second after that wait.
+// so the reads after the Enter may wait for omp's next frame; the gate still
+// ends five seconds after the Enter, or one second after that wait, and the
+// failure names the time that actually passed since the Enter.
 for (const fresh of [false, true]) {
   test(`agent prompt --wait stalls after five seconds when a later turn takes ten seconds to start${fresh ? ", with the log's real time" : ""}`, (t) => {
     const w = worker(t);
@@ -1657,7 +1752,8 @@ for (const fresh of [false, true]) {
     w.edit((x) => { x.panes[50].turnDelayMs = 10_000; x.panes[50].omp.fresh = fresh; });
     const [r, took] = timed(() => w.run("agent", "prompt", "app-work-1-1", "go again", "--wait"));
     assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-    assert.match(r.error.message, /no activity within 5000ms/);
+    const elapsed = Number(/no activity within (\d+)ms of the prompt/.exec(r.error.message)?.[1]);
+    assert.ok(elapsed > 5000 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, past the gate and within the call's ${took}ms`);
     assert.ok(took >= 5000 && took < 8000, `the later prompt waited out its five-second gate, not more (${took}ms)`);
   });
 }
