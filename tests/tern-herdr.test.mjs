@@ -199,6 +199,7 @@ switch (a[0]) {
     out("");
   }
   case "send": {
+    if (a[2] === "keys") w.keysAt = Date.now();
     const p = pane(a[1]);
     const o = p.omp;
     if (a[2] === "paste" && !ompFg(p)) p.lineBuffer = (p.lineBuffer || "") + a[3];
@@ -938,14 +939,6 @@ test("a dialog omp has hidden until the answer is ready still reads as blocked",
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
 });
 
-// Appends, `after` ms from now, a frame omp held back, leaving the log's time
-// as the append sets it; with `every`, appends it again each `every` ms for
-// twelve seconds.
-function flushLater(w, after, ops, { sf = "s:1", every = 0 } = {}) {
-  const append = `require("node:fs").appendFileSync(${JSON.stringify(w.log(50))}, ${JSON.stringify(apc("f", { sf, s: 99, ops }))})`;
-  const repeat = every ? `const t = setInterval(() => { try { ${append}; } catch { clearInterval(t); } }, ${every}); setTimeout(() => clearInterval(t), 12_000);` : "";
-  spawn(process.execPath, ["-e", `setTimeout(() => { ${append}; ${repeat} }, ${after})`], { detached: true, stdio: "ignore" }).unref();
-}
 // Appends each `[after, text]` of `steps` to the write log `after` ms from now,
 // leaving the log's time as the append sets it. The texts go through files, so
 // one may be larger than a command line.
@@ -956,6 +949,15 @@ function appendLater(w, steps) {
     return `setTimeout(() => fs.appendFileSync(${JSON.stringify(w.log(50))}, fs.readFileSync(${JSON.stringify(file)})), ${after});`;
   });
   spawn(process.execPath, ["-e", `const fs = require("node:fs"); ${timers.join(" ")}`], { detached: true, stdio: "ignore" }).unref();
+}
+// Appends, `after` ms from now, a frame omp held back, leaving the log's time
+// as the append sets it; with `every`, appends it again each `every` ms for
+// twelve seconds.
+function flushLater(w, after, ops, { sf = "s:1", every = 0 } = {}) {
+  const text = apc("f", { sf, s: 99, ops });
+  const times = [after];
+  for (let at = after + every; every && at <= after + 12_000; at += every) times.push(at);
+  appendLater(w, times.map((at) => [at, text]));
 }
 const timed = (fn) => { const started = Date.now(); const value = fn(); return [value, Date.now() - started]; };
 const WORKING = [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]];
@@ -969,10 +971,10 @@ function splitSizedFrame() {
   return `\x1b_tsp;f;${body("x".repeat(SPLIT_BYTES - body("").length))}\x1b\\`;
 }
 
-// omp sends no more than two frames Tern has not acknowledged; a pane out of
-// sight acknowledges none, and omp sends what it held five seconds after the
-// oldest unacknowledged frame. The log holds no acknowledgement, so two frames
-// written within those five seconds may be holding others back.
+// omp sends no more than two frames Tern has not acknowledged, and sends what
+// it held five seconds after the oldest unacknowledged frame. The log holds no
+// acknowledgement, so for a Tern that acknowledges none, two frames written
+// within those five seconds may be holding others back.
 test("a read reports the frames omp holds back while its pane is out of sight, though they land after the read starts", (t) => {
   const w = worker(t);
   w.frame(50, WORKING, { fresh: true });
@@ -1152,14 +1154,17 @@ test("send-keys succeeds when the dialog it answers leaves the surface suspended
   assert.deepEqual(r.json.result.keys, ["Enter"]);
 });
 
+// Each test reads the time from the keys, which the fake `tern` records, to the
+// end of the call.
 test("send-keys on a blocked worker that keeps drawing returns within about a second of its keys", (t) => {
   const w = worker(t);
   w.edit((x) => { x.panes[50].states = ["blocked"]; });
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
   flushLater(w, 0, [], { every: 500 });
-  const [r, took] = timed(() => w.run("agent", "send-keys", "app-work-1-1", "down"));
+  const r = w.run("agent", "send-keys", "app-work-1-1", "down");
+  const took = Date.now() - w.read().keysAt;
   assert.equal(r.code, 0, r.stderr);
-  assert.ok(took < 1500, `send-keys returned within its one second (${took}ms)`);
+  assert.ok(took < 1500, `send-keys returned ${took}ms after its keys`);
 });
 
 // The two keys' frames are recent, so omp may hold more behind them, and none follows.
@@ -1168,9 +1173,10 @@ test("send-keys on a blocked worker stops waiting for held frames at its one-sec
   w.edit((x) => { x.panes[50].states = ["blocked"]; });
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
   w.edit((x) => { x.panes[50].omp.fresh = true; });
-  const [r, took] = timed(() => w.run("agent", "send-keys", "app-work-1-1", "down", "down"));
+  const r = w.run("agent", "send-keys", "app-work-1-1", "down", "down");
+  const took = Date.now() - w.read().keysAt;
   assert.equal(r.code, 0, r.stderr);
-  assert.ok(took < 1500, `send-keys returned within its one second (${took}ms)`);
+  assert.ok(took < 1500, `send-keys returned ${took}ms after its keys`);
 });
 
 // TERN.md's Setup gates the run on these two answers.
@@ -1740,6 +1746,9 @@ test("agent prompt --wait reads a later skill turn that ended before its first r
   assert.equal(r.json.result.agent.agent_status, "done");
 });
 
+// The milliseconds an agent_prompt_stalled failure says passed since the Enter.
+const stalledAfter = (r) => Number(/no activity within (\d+)ms of the prompt/.exec(r.error?.message)?.[1]);
+
 // With the log's real time, omp's paste and Enter frames are two recent frames,
 // so the reads after the Enter may wait for omp's next frame; the gate still
 // ends five seconds after the Enter, or one second after that wait, and the
@@ -1752,14 +1761,27 @@ for (const fresh of [false, true]) {
     w.edit((x) => { x.panes[50].turnDelayMs = 10_000; x.panes[50].omp.fresh = fresh; });
     const [r, took] = timed(() => w.run("agent", "prompt", "app-work-1-1", "go again", "--wait"));
     assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-    const elapsed = Number(/no activity within (\d+)ms of the prompt/.exec(r.error.message)?.[1]);
-    assert.ok(elapsed > 5000 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, past the gate and within the call's ${took}ms`);
+    const elapsed = stalledAfter(r);
+    assert.ok(elapsed >= 5000 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, past the gate and within the call's ${took}ms`);
     assert.ok(took >= 5000 && took < 8000, `the later prompt waited out its five-second gate, not more (${took}ms)`);
   });
 }
 
-// Right after a turn omp has taken five seconds to empty its composer, and it
-// may draw the turn in a later frame.
+// The gate lasts one second past the composer emptying, so it ends about seven
+// seconds after the Enter here, past its five.
+test("agent prompt --wait names the time since the Enter when omp empties its composer late and starts nothing", (t) => {
+  const w = worker(t);
+  const first = w.run("agent", "prompt", "app-work-1-1", "go", "--wait");
+  assert.equal(first.json?.result.agent.agent_status, "done", first.stderr);
+  w.edit((x) => { x.panes[50].noTurn = true; x.panes[50].submitDelayMs = 6000; });
+  const [r, took] = timed(() => w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait"));
+  assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
+  const elapsed = stalledAfter(r);
+  assert.ok(elapsed >= 7000 && elapsed <= took, `the message names the ${elapsed}ms since the Enter, within the call's ${took}ms`);
+});
+
+// omp may empty its composer more than five seconds after the Enter, and draw
+// the turn in a later frame.
 test("agent prompt --wait reads a later turn as done when omp empties its composer more than five seconds after the Enter", (t) => {
   const w = worker(t);
   const first = w.run("agent", "prompt", "app-work-1-1", "go", "--wait");
@@ -1774,7 +1796,7 @@ test("agent prompt --wait reports a twenty-second stall when omp takes its first
   w.edit((x) => { x.panes[50].noTurn = true; });
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-  assert.match(r.error.message, /no activity within 20000ms/);
+  assert.ok(stalledAfter(r) >= 20_000, r.error?.message);
 });
 
 test("agent prompt --wait reports a five-second stall when omp takes a later prompt but starts nothing", (t) => {
@@ -1784,7 +1806,8 @@ test("agent prompt --wait reports a five-second stall when omp takes a later pro
   w.edit((x) => { x.panes[50].noTurn = true; });
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-  assert.match(r.error.message, /no activity within 5000ms/);
+  const elapsed = stalledAfter(r);
+  assert.ok(elapsed >= 5000 && elapsed < 20_000, `a later prompt's five-second gate, not the first prompt's twenty (${elapsed}ms)`);
 });
 
 test("an eight-second timeout ends the first prompt before its twenty-second activity gate", (t) => {
@@ -1807,7 +1830,7 @@ test("agent start gives a relaunched omp its twenty-second first-prompt gate in 
   w.edit((x) => { x.panes[50].noTurn = true; });
   const r = w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait");
   assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
-  assert.match(r.error.message, /20000ms/);
+  assert.ok(stalledAfter(r) >= 20_000, r.error?.message);
 });
 
 test("a --timeout shorter than the activity gate ends the prompt with timeout", (t) => {
@@ -1816,7 +1839,7 @@ test("a --timeout shorter than the activity gate ends the prompt with timeout", 
   assert.equal(w.run("agent", "prompt", "app-work-1-1", "/nothing", "--wait", "--timeout", "300").error?.code, "timeout");
 });
 
-// Right after a turn omp has taken five seconds to show a paste.
+// omp may take more than a second to show a paste and to empty its composer.
 test("agent prompt waits past a second for a paste and an Enter that omp takes late", (t) => {
   const w = worker(t);
   w.edit((x) => { x.panes[50].echoDelayMs = 1500; x.panes[50].submitDelayMs = 1500; });

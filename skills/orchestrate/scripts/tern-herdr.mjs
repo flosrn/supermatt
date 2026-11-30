@@ -21,8 +21,9 @@ const SUBMIT_MAX_MS = 10_000;
 // assistant output up to 12.3s later (measured); later prompts get five seconds.
 const FIRST_PROMPT_GATE_MS = 20_000;
 const PROMPT_GATE_MS = 5000;
-// How long the gate lasts at least once omp has emptied its composer, which it
-// can do more than five seconds after the Enter, drawing the turn a frame later.
+// How long the gate lasts at least once omp has emptied its composer, which a
+// read can first see more than five seconds after the Enter, omp drawing the
+// turn a frame later.
 const GATE_AFTER_SUBMIT_MS = 1000;
 // zsh's ctrl+u clears one line of a multi-line input per press, and an extra
 // press on an empty line does nothing; ctrl+c would clear it all at once, but it
@@ -235,10 +236,10 @@ function receive(doc, payload, from, stamp) {
     body = body.slice(m[0].length);
   }
   if (params.c !== undefined) {
-    const chunks = (doc.chunks[params.c] ??= { from, body: "" });
-    chunks.body += body;
+    const pending = (doc.chunks[params.c] ??= { from, body: "" });
+    pending.body += body;
     if (params.m === "1") return;
-    ({ from, body } = chunks);
+    ({ from, body } = pending);
     delete doc.chunks[params.c];
   }
   let message;
@@ -274,17 +275,17 @@ const surfacesOf = (doc) => [doc.session, ...Object.values(doc.screens)].filter(
 // Whether omp may still hold frames back for surface `s`: its last CREDITS
 // frames were sent within the time omp holds them.
 const holding = (s, now) => s.sent.length >= CREDITS && now < s.sent[0].at + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS;
-// Whether the last frame of `s` started at or past log offset `since`, so it
-// carries what omp held before it: neither it nor the frame before it is
+// Whether the last frame of `s` started at or past log offset `readFrom`, so
+// it carries what omp held before it: neither it nor the frame before it is
 // large enough to be part of a split reconciliation.
-function caughtUp(s, since) {
+function caughtUp(s, readFrom) {
   const [before, last] = s.sent.slice(-2);
-  return last.from >= since && last.bytes < SPLIT_BYTES && before.bytes < SPLIT_BYTES;
+  return last.from >= readFrom && last.bytes < SPLIT_BYTES && before.bytes < SPLIT_BYTES;
 }
 // Whether a surface of `doc` may still hold frames back that omp has sent no
-// frame for since log offset `since`.
-function held(doc, now, since) {
-  return doc.open && surfacesOf(doc).some((s) => holding(s, now) && !caughtUp(s, since));
+// frame for from log offset `readFrom` on.
+function held(doc, now, readFrom) {
+  return doc.open && surfacesOf(doc).some((s) => holding(s, now) && !caughtUp(s, readFrom));
 }
 const sizeOf = (log) => { try { return statSync(log).size; } catch { return 0; } };
 
@@ -357,10 +358,10 @@ function* visible(nodes, id) {
 // reach the log by that time, or until `until` when that comes first. A log
 // quiet that long is read at once.
 function view(log, until = Infinity) {
-  const since = sizeOf(log);
+  const readFrom = sizeOf(log);
   let doc = surface(log);
   const giveUp = Math.min(Date.now() + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS, until);
-  while (doc && held(doc, Date.now(), since) && Date.now() < giveUp) {
+  while (doc && held(doc, Date.now(), readFrom) && Date.now() < giveUp) {
     sleep(50);
     doc = surface(log);
   }
