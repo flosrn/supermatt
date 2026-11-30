@@ -21,6 +21,9 @@ const SUBMIT_MAX_MS = 10_000;
 // assistant output up to 12.3s later (measured); later prompts get five seconds.
 const FIRST_PROMPT_GATE_MS = 20_000;
 const PROMPT_GATE_MS = 5000;
+// How long the gate lasts at least once omp has emptied its composer, which it
+// can do more than five seconds after the Enter, drawing the turn a frame later.
+const GATE_AFTER_SUBMIT_MS = 1000;
 // zsh's ctrl+u clears one line of a multi-line input per press, and an extra
 // press on an empty line does nothing; ctrl+c would clear it all at once, but it
 // interrupts a shell still sourcing its rc file or running a cd hook.
@@ -746,12 +749,13 @@ const commands = {
     // Herdr's gate: a prompt sent to an agent that is not working must show
     // activity within five seconds of the Enter, or it probably never landed;
     // the first prompt omp takes gets FIRST_PROMPT_GATE_MS. It counts from the
-    // Enter because the reads in between may wait out a hold. A user message or
-    // skill command card in the chat counts too, since a short turn can start
-    // and end within frames omp held back.
+    // Enter because the reads in between may wait out a hold, and lasts at
+    // least GATE_AFTER_SUBMIT_MS past them. A user message or skill command card
+    // in the chat counts too, since a short turn can start and end within
+    // frames omp held back.
     if (agent.agent_status !== "working") {
       const gateMs = first ? FIRST_PROMPT_GATE_MS : PROMPT_GATE_MS;
-      const gate = Math.min(deadline ?? Infinity, entered + gateMs);
+      const gate = Math.min(deadline ?? Infinity, Math.max(entered + gateMs, Date.now() + GATE_AFTER_SUBMIT_MS));
       try {
         poll(gate, () => {
           const now = current(agent);

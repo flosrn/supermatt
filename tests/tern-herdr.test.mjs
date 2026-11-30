@@ -1609,8 +1609,7 @@ test("tern process calls that fail for a moment do not cost a live worker its na
   assert.equal(w.run("agent", "prompt", "app-work-1-1", "go", "--wait").json?.result.agent.agent_status, "done");
 });
 
-// The prompt's own reads take a few seconds before the gate starts, so the turn
-// starts ten seconds after the Enter to land past a five-second gate.
+// The turn starts ten seconds after the Enter, past a five-second gate.
 test("agent prompt --wait gives the first skill prompt time to start ten seconds after the Enter", (t) => {
   const w = worker(t);
   w.edit((x) => { x.panes[50].skillCard = true; x.panes[50].turnDelayMs = 10_000; });
@@ -1649,7 +1648,7 @@ test("agent prompt --wait reads a later skill turn that ended before its first r
 
 // With the log's real time, omp's paste and Enter frames are two recent frames,
 // so the reads after the Enter wait out a hold in any pane; the gate still ends
-// five seconds after the Enter.
+// five seconds after the Enter, or one second after that wait.
 for (const fresh of [false, true]) {
   test(`agent prompt --wait stalls after five seconds when a later turn takes ten seconds to start${fresh ? ", with the log's real time" : ""}`, (t) => {
     const w = worker(t);
@@ -1659,9 +1658,20 @@ for (const fresh of [false, true]) {
     const [r, took] = timed(() => w.run("agent", "prompt", "app-work-1-1", "go again", "--wait"));
     assert.equal(r.error?.code, "agent_prompt_stalled", r.stderr);
     assert.match(r.error.message, /no activity within 5000ms/);
-    assert.ok(took >= 5000, `the later prompt waited out its five-second gate (${took}ms)`);
+    assert.ok(took >= 5000 && took < 8000, `the later prompt waited out its five-second gate, not more (${took}ms)`);
   });
 }
+
+// Right after a turn omp has taken five seconds to empty its composer, and it
+// may draw the turn in a later frame.
+test("agent prompt --wait reads a later turn as done when omp empties its composer more than five seconds after the Enter", (t) => {
+  const w = worker(t);
+  const first = w.run("agent", "prompt", "app-work-1-1", "go", "--wait");
+  assert.equal(first.json?.result.agent.agent_status, "done", first.stderr);
+  w.edit((x) => { x.panes[50].submitDelayMs = 6000; x.panes[50].turnDelayMs = 700; });
+  const r = w.run("agent", "prompt", "app-work-1-1", "go again", "--wait");
+  assert.equal(r.json?.result.agent.agent_status, "done", r.stderr);
+});
 
 test("agent prompt --wait reports a twenty-second stall when omp takes its first prompt but starts nothing", (t) => {
   const w = worker(t, { fakeTime: true });
