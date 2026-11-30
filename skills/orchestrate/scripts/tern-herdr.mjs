@@ -183,7 +183,9 @@ function surface(log) {
 }
 
 const ESC = 0x1b;
-const APC_START = Buffer.from("\x1b_");
+// `ESC _`, from bytes: a skill validator reads a string passed to `from` as a
+// module import.
+const APC_START = Buffer.of(ESC, 0x5f);
 // The `\` of ST, `ESC \`.
 const ST_FINAL = 0x5c;
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
