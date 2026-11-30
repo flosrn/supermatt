@@ -25,8 +25,8 @@ const PROMPT_GATE_MS = 5000;
 // press on an empty line does nothing; ctrl+c would clear it all at once, but it
 // interrupts a shell still sourcing its rc file or running a cd hook.
 const LINE_CLEARS = 300;
-// A surface record no name holds is removed once it has been still this long:
-// its omp has exited, or never started.
+// A write log no name holds is removed once it has been still this long: its
+// omp has exited, or never started.
 const ORPHAN_MS = 10 * 60_000;
 
 // What a failed prompt left in omp's composer, for the caller to act on.
@@ -89,7 +89,7 @@ function poll(deadline, check, readLimit = deadline) {
   }
 }
 
-// ---- registry: agent names, display labels and surface records
+// ---- registry: agent names, display labels and write logs
 
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; }
@@ -102,10 +102,10 @@ function writeJson(file, value) {
 }
 const nameFile = (name) => join(DIR, "names", `${name}.json`);
 const metaFile = (pane) => join(DIR, "meta", `${pane}.json`);
-const RECORDS = join(DIR, "records");
-const replayFile = (record) => join(DIR, "replays", `${basename(record)}.json`);
-// Present once the omp writing `record` has taken a prompt.
-const promptedFile = (record) => join(DIR, "prompted", `${basename(record)}.json`);
+const LOGS = join(DIR, "logs");
+const replayFile = (log) => join(DIR, "replays", `${basename(log)}.json`);
+// Present once the omp writing `log` has taken a prompt.
+const promptedFile = (log) => join(DIR, "prompted", `${basename(log)}.json`);
 function names() {
   try {
     return readdirSync(join(DIR, "names")).filter((f) => f.endsWith(".json")).map((f) => ({ name: f.slice(0, -5), ...readJson(join(DIR, "names", f)) }));
@@ -114,29 +114,36 @@ function names() {
 function forget(name) {
   const entry = readJson(nameFile(name));
   rmSync(nameFile(name), { force: true });
-  if (entry?.record) dropRecord(entry.record);
+  if (entry?.log) dropLog(entry.log);
 }
-function dropRecord(record) {
-  rmSync(record, { force: true });
-  rmSync(replayFile(record), { force: true });
-  rmSync(promptedFile(record), { force: true });
+function dropLog(log) {
+  rmSync(log, { force: true });
+  rmSync(replayFile(log), { force: true });
+  rmSync(promptedFile(log), { force: true });
 }
 
-// ---- omp's surface, replayed from the record it writes
+// ---- omp's surface, replayed from its write log
 //
 // A native omp draws its composer, its dialogs and its working row in the dock
 // and the layer of its inline session surface, which no `tern capture` shows.
-// Launched with PI_TUI_TSP_RECORD, omp appends every Surface Protocol message it
-// sends or reads to a file; replaying the frames rebuilds the session's dock and
+// Launched with PI_TUI_WRITE_LOG, omp appends every byte it writes to its pane
+// to that file: terminal output, and each Surface Protocol message it sends as
+// an APC string, `ESC _ tsp ; <verb> [; key=value]* ; <body> ESC \`. A body
+// over the APC limit is split into chunks sharing `c=<id>`, every chunk but the
+// last carrying `m=1`. Replaying the frames rebuilds the session's dock and
 // layer, and every region of a full-screen surface omp opens over it. The
-// replay is saved with the byte offset it reached, so each call reads only the
-// messages written since.
+// replay is saved with the offset of the first byte it has not read whole and
+// the chunks of messages still incomplete, so each call reads only what was
+// written since, and a message cut off mid-write is read whole later.
 //
-// omp holds back its frames while two are unacknowledged, and Tern acknowledges
-// only frames a window draws, so a pane out of sight (another tab, or a pane
-// opened in one) gets its frames late: omp sends what it held once its oldest
-// unacknowledged frame is five seconds old (measured). A replay taken while omp
-// holds frames back may be that late, so `view` waits until omp has sent them.
+// The log holds no acknowledgement and no time. omp holds back its frames
+// while two are unacknowledged, and Tern acknowledges only frames a window
+// draws, so a pane out of sight (another tab, or a pane opened in one) gets its
+// frames late: omp sends what it held once its oldest unacknowledged frame is
+// five seconds old (measured). The replay stamps each frame with the log's
+// modification time when it first reads it, never earlier than omp sent it, so
+// omp can hold frames back only while a surface has two frames stamped within
+// that window, and `view` then waits until omp has sent them.
 
 const SESSION_REGIONS = new Set(["dock", "layer"]);
 const SCREEN_REGIONS = new Set(["main", "dock", "layer"]);
@@ -144,26 +151,26 @@ const PROMPT_CARDS = new Set(["omp.user", "omp.skill"]);
 const CREDITS = 2;
 const ACK_TIMEOUT_MS = 5000;
 const FLUSH_MARGIN_MS = 250;
+const REPLAY_VERSION = 5;
 
-// A surface kept from the record: its id, the nodes of its regions kept, and
-// the frames omp sent it that Tern has not acknowledged.
-const newSurface = (sf) => ({ sf, nodes: {}, unacked: [] });
+// A surface kept from the log: its id, the nodes of its regions kept, and the
+// stamps of the last CREDITS frames omp sent it.
+const newSurface = (sf) => ({ sf, nodes: {}, sent: [] });
 
-function surface(record) {
+function surface(log) {
   let fd;
-  try { fd = openSync(record, "r"); } catch { return undefined; }
+  try { fd = openSync(log, "r"); } catch { return undefined; }
   try {
-    const size = fstatSync(fd).size;
-    let doc = readJson(replayFile(record));
-    if (doc?.v !== 4 || doc.offset > size) doc = { v: 4, offset: 0, session: null, open: false, suspended: false, screens: {}, prompts: 0 };
+    const { size, mtimeMs } = fstatSync(fd);
+    let doc = readJson(replayFile(log));
+    if (doc?.v !== REPLAY_VERSION || doc.offset > size) doc = { v: REPLAY_VERSION, offset: 0, chunks: {}, session: null, open: false, suspended: false, screens: {}, prompts: 0 };
     if (size > doc.offset) {
       const bytes = Buffer.alloc(size - doc.offset);
       readSync(fd, bytes, 0, bytes.length, doc.offset);
-      const end = bytes.lastIndexOf(10);
-      if (end >= 0) {
-        for (const line of bytes.subarray(0, end).toString("utf8").split("\n")) replay(doc, line);
-        doc.offset += end + 1;
-        writeJson(replayFile(record), doc);
+      const read = readMessages(doc, bytes, mtimeMs);
+      if (read > 0) {
+        doc.offset += read;
+        writeJson(replayFile(log), doc);
       }
     }
     return doc;
@@ -172,19 +179,60 @@ function surface(record) {
   }
 }
 
-function replay(doc, line) {
+const ESC = 0x1b;
+const APC_START = Buffer.from("\x1b_");
+// The `\` of ST, `ESC \`.
+const ST_FINAL = 0x5c;
+const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
+
+// Replays the Surface Protocol messages in `bytes` and returns how many bytes
+// it read whole: all of them, or up to an APC string still being written. An
+// APC string ends at the next ESC, as in a terminal: `ESC \` terminates it, any
+// other escape aborts it. Bytes outside APC strings, and APC strings other
+// than `tsp`, change nothing.
+function readMessages(doc, bytes, stamp) {
+  let at = 0;
+  for (;;) {
+    const start = bytes.indexOf(APC_START, at);
+    if (start < 0) return bytes.at(-1) === ESC ? bytes.length - 1 : bytes.length;
+    const end = bytes.indexOf(ESC, start + APC_START.length);
+    if (end < 0 || end + 1 === bytes.length) return start;
+    if (bytes[end + 1] !== ST_FINAL) {
+      at = end;
+      continue;
+    }
+    at = end + 2;
+    const payload = bytes.toString("utf8", start + APC_START.length, end);
+    if (payload.startsWith("tsp;")) receive(doc, payload.slice(4), stamp);
+  }
+}
+
+// One `tsp` payload, `<verb> [; key=value]* ; <body>`: replays its message, or
+// keeps a chunk until the last chunk of its message arrives.
+function receive(doc, payload, stamp) {
+  const semi = payload.indexOf(";");
+  if (semi <= 0) return;
+  const verb = payload.slice(0, semi);
+  let body = payload.slice(semi + 1);
+  const params = {};
+  for (let m = PARAM.exec(body); m; m = PARAM.exec(body)) {
+    params[m[1]] = m[2];
+    body = body.slice(m[0].length);
+  }
+  if (params.c !== undefined) {
+    doc.chunks[params.c] = (doc.chunks[params.c] ?? "") + body;
+    if (params.m === "1") return;
+    body = doc.chunks[params.c];
+    delete doc.chunks[params.c];
+  }
   let message;
-  try { message = JSON.parse(line); } catch { return; }
-  const { dir, verb, body, t } = message ?? {};
-  if (!body) return;
-  // omp counts a surface's frames as acknowledged once the oldest is ACK_TIMEOUT_MS old.
-  for (const s of surfacesOf(doc)) if (s.unacked.length && t >= s.unacked[0].t + ACK_TIMEOUT_MS) s.unacked = [];
+  try { message = JSON.parse(body); } catch { return; }
+  if (message && typeof message === "object") replay(doc, verb, message, stamp);
+}
+
+function replay(doc, verb, body, stamp) {
   const target = body.sf === doc.session?.sf ? doc.session : doc.screens[body.sf];
-  if (dir === "in") {
-    if (verb === "e" && body.ev === "ack" && target) target.unacked = target.unacked.filter((f) => f.s > body.s);
-  } else if (dir !== "out") {
-    return;
-  } else if (verb === "o") {
+  if (verb === "o") {
     if (body.mode === "screen") doc.screens[body.id] = newSurface(body.id);
     else if (body.mode === "inline" && body.role === "omp.session") Object.assign(doc, { session: newSurface(body.id), open: true, suspended: false, screens: {} });
   } else if (verb === "x") {
@@ -201,7 +249,7 @@ function replay(doc, line) {
         apply(target, SESSION_REGIONS, op);
       }
     }
-    target.unacked.push({ s: body.s, t });
+    target.sent = [...target.sent, stamp].slice(-CREDITS);
   }
 }
 
@@ -209,7 +257,7 @@ const surfacesOf = (doc) => [doc.session, ...Object.values(doc.screens)].filter(
 
 // Whether omp may still hold frames back for one of its surfaces.
 function held(doc, now) {
-  return doc.open && surfacesOf(doc).some((s) => s.unacked.length >= CREDITS && now < s.unacked[0].t + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS);
+  return doc.open && surfacesOf(doc).some((s) => s.sent.length >= CREDITS && now < s.sent[0] + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS);
 }
 
 // Applies one frame op to the nodes kept of `surface`: the subtrees of its
@@ -275,20 +323,20 @@ function* visible(nodes, id) {
 // composer that cannot take a prompt yet. Idle: a sendable composer alone. A
 // closed session surface is an omp on its way out. It waits for frames omp
 // holds back, but at most ACK_TIMEOUT_MS + FLUSH_MARGIN_MS from the call: the
-// frames held then reach the record by that time, so the view is never older
+// frames held then reach the log by that time, so the view is never older
 // than the call, and a worker that keeps drawing out of sight cannot hold the
-// read for longer.
-function view(record) {
-  let doc = surface(record);
+// read for longer. A log quiet that long is read at once.
+function view(log) {
+  let doc = surface(log);
   const giveUp = Date.now() + ACK_TIMEOUT_MS + FLUSH_MARGIN_MS;
   while (doc && held(doc, Date.now()) && Date.now() < giveUp) {
     sleep(50);
-    doc = surface(record);
+    doc = surface(log);
   }
-  if (!doc) return { record, status: "unknown", reason: `it has written no surface record at ${record}` };
-  if (!doc.session) return { record, status: "unknown", reason: "it has not opened its surface yet" };
-  if (!doc.open) return { record, status: "exited", doc };
-  if (doc.suspended) return { record, status: "unknown", reason: "it has handed its pane back to the terminal", doc };
+  if (!doc) return { log, status: "unknown", reason: `it has no write log at ${log}` };
+  if (!doc.session) return { log, status: "unknown", reason: "it has not opened its surface yet" };
+  if (!doc.open) return { log, status: "exited", doc };
+  if (doc.suspended) return { log, status: "unknown", reason: "it has handed its pane back to the terminal", doc };
   const { nodes } = doc.session;
   let dialog = Object.keys(doc.screens).length > 0, working = false, editor;
   for (const [id, node] of visible(nodes, "dock")) {
@@ -299,7 +347,7 @@ function view(record) {
   }
   for (const [, node] of visible(nodes, "layer")) if ((node.p.role ?? "").startsWith("omp.overlay.")) dialog = true;
   const status = dialog ? "blocked" : working || editor?.p.sendable !== true ? "working" : "idle";
-  return { record, status, composer: editor ? editor.p.text ?? "" : undefined, prompts: doc.prompts, doc };
+  return { log, status, composer: editor ? editor.p.text ?? "" : undefined, prompts: doc.prompts, doc };
 }
 
 // ---- what the capture leaves out, as text, the way it reads on screen
@@ -381,12 +429,12 @@ const SURFACE = Symbol("surface");
 const PROCESS_QUERY_FAILED = Symbol("process query failed");
 
 // The agent in a pane right now, or undefined when its foreground is not omp.
-// An omp `agent start` launched is read from its surface record (`record`, or
-// the one its name holds); any other omp, the orchestrator's own pane among
+// An omp `agent start` launched is read from its write log (`log`, or the one
+// its name holds); any other omp, the orchestrator's own pane among
 // them, only from Tern's working flag. A pane the fresh inspect after a failed
 // process query no longer shows is dropped from `snap` too, so the caller treats
 // it as absent from inspect and keeps its name.
-function agentIn(pane, snap = snapshot(), record) {
+function agentIn(pane, snap = snapshot(), log) {
   const info = snap.panes.get(pane);
   if (!info) return undefined;
   let fg;
@@ -398,7 +446,7 @@ function agentIn(pane, snap = snapshot(), record) {
   }
   if (!isOmp(fg)) return undefined;
   const named = names().find((n) => n.pane === pane && n.pid === fg.pid);
-  const surfaceView = record || named?.record ? view(record || named.record) : undefined;
+  const surfaceView = log || named?.log ? view(log || named.log) : undefined;
   const meta = readJson(metaFile(pane));
   const agent = {
     agent: "omp",
@@ -459,36 +507,36 @@ function assertNameFree(name, agent) {
 
 function claim(name, agent) {
   assertNameFree(name, agent);
-  const record = agent[SURFACE]?.record;
+  const log = agent[SURFACE]?.log;
   for (const n of names()) if (n.pane === agent.pane_id && n.name !== name) {
     rmSync(nameFile(n.name), { force: true });
-    if (n.record && n.record !== record) dropRecord(n.record);
+    if (n.log && n.log !== log) dropLog(n.log);
   }
-  writeJson(nameFile(name), { pane: agent.pane_id, pid: agent.pid, ...(record ? { record } : {}) });
+  writeJson(nameFile(name), { pane: agent.pane_id, pid: agent.pid, ...(log ? { log } : {}) });
   return { ...agent, name };
 }
 
-// Clears each name whose omp has left its pane, with its record, then removes
-// the records no name holds once they have been still for ORPHAN_MS: an omp
-// that never came up, or one whose name was cleared before it exited. A name
-// whose pane Tern does not find here is cleared once its record has been still
-// that long too, or immediately when no record exists.
-function sweepRecords() {
+// Clears each name whose omp has left its pane, with its write log, then
+// removes the logs no name holds once they have been still for ORPHAN_MS: an
+// omp that never came up, or one whose name was cleared before it exited. A
+// name whose pane Tern does not find here is cleared once its log has been
+// still that long too, or immediately when no log exists.
+function sweepLogs() {
   for (const n of names()) {
-    if (!n.record) continue;
+    if (!n.log) continue;
     const pid = foregroundPid(n.pane);
-    if (pid === undefined ? still(n.record) || (!existsSync(n.record) && !snapshot().panes.has(n.pane)) : pid !== n.pid) forget(n.name);
+    if (pid === undefined ? still(n.log) || (!existsSync(n.log) && !snapshot().panes.has(n.pane)) : pid !== n.pid) forget(n.name);
   }
-  const held = new Set(names().map((n) => n.record).filter(Boolean));
+  const held = new Set(names().map((n) => n.log).filter(Boolean));
   let files;
-  try { files = readdirSync(RECORDS); } catch { return; }
+  try { files = readdirSync(LOGS); } catch { return; }
   for (const f of files) {
-    const record = join(RECORDS, f);
-    if (!held.has(record) && still(record)) dropRecord(record);
+    const log = join(LOGS, f);
+    if (!held.has(log) && still(log)) dropLog(log);
   }
 }
-function still(record) {
-  try { return Date.now() - statSync(record).mtimeMs > ORPHAN_MS; } catch { return false; }
+function still(log) {
+  try { return Date.now() - statSync(log).mtimeMs > ORPHAN_MS; } catch { return false; }
 }
 
 // ---- arguments
@@ -604,20 +652,21 @@ const commands = {
     const pane = flags.pane;
     const { child, fg } = foreground(pane);
     if (!fg || fg.pid !== child?.pid) throw new Failure("agent_pane_busy", `pane ${pane} is not at its shell prompt`);
-    sweepRecords();
-    mkdirSync(RECORDS, { recursive: true });
-    const record = join(RECORDS, `${pane}-${Date.now()}-${process.pid}.jsonl`);
+    sweepLogs();
+    mkdirSync(LOGS, { recursive: true });
+    const log = join(LOGS, `${pane}-${Date.now()}-${process.pid}.log`);
     // The ctrl+u presses discard the input line, where a keystroke meant for an
     // omp that just exited would otherwise run ahead of the launch.
     try {
       tern("send", pane, "keys", ...Array(LINE_CLEARS).fill("ctrl+u"));
-      tern("run", pane, ["PI_TUI_NATIVE=1", `PI_TUI_TSP_RECORD=${quote(record)}`, "omp", ...rest.map(quote)].join(" "));
+      tern("run", pane, ["PI_TUI_NATIVE=1", `PI_TUI_WRITE_LOG=${quote(log)}`, "omp", ...rest.map(quote)].join(" "));
     } catch (e) {
       throw e instanceof Failure ? new Failure(e.code, `${e.message}; the name ${name} was not kept: the launch failed`) : e;
     }
     // Track the first observed omp pid and the latest read. A timeout may keep
-    // its name only with this launch's surface record too: a foreign omp can
-    // replace the launch before the first poll. `unread` confirms nothing.
+    // its name only once this launch's write log shows its session surface too:
+    // a foreign omp can replace the launch before the first poll. `unread`
+    // confirms nothing.
     let launched, last, unread;
     let found;
     try {
@@ -625,7 +674,7 @@ const commands = {
         unread = true;
         const snap = snapshot();
         try {
-          last = agentIn(pane, snap, record);
+          last = agentIn(pane, snap, log);
           unread = false;
         } catch (e) {
           if (!e[PROCESS_QUERY_FAILED]) throw e;
@@ -636,14 +685,14 @@ const commands = {
       });
     } catch (e) {
       if (e.code !== "timeout") throw e;
-      const late = `omp in pane ${pane} showed no composer ready for a prompt within ${timeout}ms (surface record ${record})`;
+      const late = `omp in pane ${pane} showed no composer ready for a prompt within ${timeout}ms (write log ${log})`;
       // Why the name stays unclaimed, or undefined once it is claimed.
       const unclaimed = (() => {
         if (launched === undefined) return "Tern never showed omp in the pane's foreground";
         if (unread) return `Tern could not read the pane's foreground to confirm omp pid ${launched} is still there`;
         if (!last) return `omp pid ${launched} has left the pane's foreground`;
         if (last.pid !== launched) return `the pane's foreground is pid ${last.pid}, not the omp pid ${launched} this start launched`;
-        if (!last[SURFACE]?.doc) return "this launch has written no surface record, so its omp pid cannot be confirmed";
+        if (!last[SURFACE]?.doc) return "its write log shows no omp session surface, so its omp pid cannot be confirmed";
         try {
           claim(name, last);
         } catch (c) {
@@ -690,8 +739,8 @@ const commands = {
       throw withNote(e, PASTE_UNSEEN);
     }
     if (sent.composer) throw new Failure("agent_prompt_stalled", `agent ${who} kept the prompt in its composer after Enter; ${TEXT_UNSENT}`);
-    const first = !readJson(promptedFile(before.record));
-    if (first) writeJson(promptedFile(before.record), true);
+    const first = !readJson(promptedFile(before.log));
+    if (first) writeJson(promptedFile(before.log), true);
     if (!flags.wait) return { agent };
     // Herdr's gate: a prompt sent to an agent that is not working must show
     // activity within five seconds, or it probably never landed; the first
@@ -747,7 +796,7 @@ const commands = {
     const agent = resolve(positional[0]);
     const keys = positional.slice(1).map(ternKey);
     tern("send", agent.pane_id, "keys", ...keys);
-    // The record shows a key's effect some 40ms after it lands; returning first
+    // The log shows a key's effect some 40ms after it lands; returning first
     // would let the next wait read the closed dialog as blocked.
     if (agent.agent_status === "blocked") {
       const end = Date.now() + 1000;

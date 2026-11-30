@@ -5,6 +5,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
+
+// `appendLog` runs both here and inside the fake `tern`, which is CommonJS.
+const require = createRequire(import.meta.url);
 
 const cli = fileURLToPath(new URL("../skills/orchestrate/scripts/tern-herdr.mjs", import.meta.url));
 
@@ -15,11 +19,18 @@ const test = (name, fn) => nodeTest(name, { timeout: 30_000 }, fn);
 
 // A stand-in for the `tern` CLI over one world file: panes with a title, a
 // foreground process, a session file and captured text. A pane where `tern run`
-// launches omp (from `launch`) gets a native omp that writes its Surface
-// Protocol record where PI_TUI_TSP_RECORD says, as omp does: the session
-// surface, a dock with the HUD (b) and the editor slot (e) holding the
-// composer, Tern's acks (none with `launch.unacked`), and frames for what keys
-// and pastes do. Per `inspect`, a pane's `states` queue moves omp to its next
+// launches omp (from `launch`) gets a native omp that writes what omp 19.3
+// writes where PI_TUI_WRITE_LOG says: terminal output, and its Surface
+// Protocol messages as APC strings, a long one in chunks (see `apc`), with no
+// time and no acknowledgement. It sends the session surface, a dock with the
+// HUD (b) and the editor slot (e) holding the composer, and frames for what
+// keys and pastes do. Each write leaves the log reading as written a minute
+// ago, so no read waits for frames omp might hold back; `launch.outOfSight`
+// keeps the log's real time, sends the launch as two frames and holds the next
+// one 4.5 seconds, as omp does in a pane out of sight. `launch.cutMs` writes
+// the next frame after the launch cut off inside its APC string, and the rest
+// that many milliseconds later; `launch.noSurface` writes terminal output and
+// no surface. Per `inspect`, a pane's `states` queue moves omp to its next
 // state (idle, working, blocked, exit, suspend; null keeps it); `afterEnter`
 // replaces that queue when Enter submits a prompt (which also adds the user's
 // message card to the chat, or an omp.skill card with an omp.skill.prompt child
@@ -56,18 +67,30 @@ if (w.failure && a[0] === w.failure.command && w.failure.remaining > 0) {
 }
 const pane = (id) => w.panes[id] || fail("no block " + id);
 const out = (v) => { save(); process.stdout.write(typeof v === "string" ? v : JSON.stringify(v, null, 2) + "\\n"); process.exit(0); };
-const write = (o, msg) => { if (o.record) fs.appendFileSync(o.record, JSON.stringify({ t: Date.now(), params: null, ...msg }) + "\\n"); };
-// Writes a frame of ops and Tern's ack, at once or from a detached process
-// delay ms later, as omp does when it is slow to react.
+${apc}
+${appendLog}
+// Appends to omp's write log, at once or from a detached process delay ms
+// later, as omp does when it is slow to react.
+function emit(o, text, delay = 0) {
+  if (!o.log) return;
+  if (o.cutNext) {
+    const at = text.lastIndexOf("\\x1b_") + 10;
+    const rest = o.cutNext;
+    o.cutNext = 0;
+    emit(o, text.slice(0, at), delay);
+    emit(o, text.slice(at), delay + rest);
+    return;
+  }
+  if (!delay) return appendLog(o.log, text, o.fresh);
+  const code = ${JSON.stringify(appendLog.toString())} + "; setTimeout(() => appendLog(" + JSON.stringify(o.log) + ", " + JSON.stringify(text) + ", " + !!o.fresh + "), " + delay + ")";
+  require("node:child_process").spawn(process.execPath, ["-e", code], { detached: true, stdio: "ignore" }).unref();
+}
+// A message with what the terminal around it shows.
+const write = (o, verb, body, delay) => emit(o, "\\x1b[?2026h" + apc(verb, body) + "\\x1b[?2026l\\r\\x1b[K", delay);
 function frame(o, ops, delay = 0) {
   o.s += 1;
-  if (!o.record) return;
-  const t = Date.now() + delay;
-  const lines = [{ t, params: null, dir: "out", verb: "f", body: { sf: "s:1", s: o.s, ops } }];
-  if (!o.unacked) lines.push({ t, params: null, dir: "in", verb: "e", body: { ev: "ack", sf: "s:1", s: o.s } });
-  const text = lines.map((l) => JSON.stringify(l) + "\\n").join("");
-  if (!delay) fs.appendFileSync(o.record, text);
-  else require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').appendFileSync(" + JSON.stringify(o.record) + ", " + JSON.stringify(text) + "), " + delay + ")"], { detached: true, stdio: "ignore" }).unref();
+  if (o.holdNext) { delay = Math.max(delay, o.holdNext); o.holdNext = 0; }
+  write(o, "f", { sf: "s:1", s: o.s, ops }, delay);
 }
 const composer = (o) => ({ id: "j", k: "col", p: { role: "omp.editor" }, c: [{ id: "j.line", k: "row", c: [{ id: "j.line/input", k: "editor", p: { text: o.text, sendable: o.sendable } }] }] });
 const dialog = () => ({ id: "u", k: "col", p: { role: "omp.editor.ask" }, c: [
@@ -79,7 +102,7 @@ const dialog = () => ({ id: "u", k: "col", p: { role: "omp.editor.ask" }, c: [
 const workingRow = { id: "q", k: "row", p: { role: "omp.working" }, c: [{ id: "q.label", k: "shimmer", p: { spans: [{ t: "Thinking" }] } }] };
 function become(p, state) {
   const o = p.omp;
-  if (state === "exit") { write(o, { dir: "out", verb: "x", body: { id: "s:1", keep: true } }); o.state = "exited"; p.foreground = p.child; return; }
+  if (state === "exit") { write(o, "x", { id: "s:1", keep: true }); o.state = "exited"; p.foreground = p.child; return; }
   if (state === "suspend") { frame(o, [["suspend"]]); return; }
   const ops = [];
   if (state === "blocked" && o.state !== "blocked") ops.push(["add", "u", "e", null, dialog()], ["del", "j"]);
@@ -114,14 +137,11 @@ function submit(p, delay) {
   } else frame(o, ops, delay);
   o.submitted = o.s;
 }
-// Whether omp's last submit frame (none: nothing pending) has reached its record.
+// Whether omp's last submit frame (none: nothing pending) has reached its log,
+// whose first chunk holds the frame's surface and sequence number.
 function landed(o) {
-  if (o.submitted === undefined || !o.record) return true;
-  const done = fs.readFileSync(o.record, "utf8").split("\\n").some((l) => {
-    let m;
-    try { m = JSON.parse(l); } catch { return false; }
-    return m.dir === "out" && m.verb === "f" && m.body.sf === "s:1" && m.body.s === o.submitted;
-  });
+  if (o.submitted === undefined || !o.log) return true;
+  const done = fs.readFileSync(o.log, "utf8").includes('{"sf":"s:1","s":' + o.submitted + ",");
   if (done) delete o.submitted;
   return done;
 }
@@ -159,12 +179,20 @@ switch (a[0]) {
     p.executed = [...(p.executed || []), (p.lineBuffer || "") + a[2]];
     p.lineBuffer = "";
     if (/\\bomp\\b/.test(a[2]) && w.launch) {
-      const m = /PI_TUI_TSP_RECORD=(?:'([^']*)'|(\\S+))/.exec(a[2]);
-      const o = p.omp = { record: w.launch.noRecord || !m ? null : m[1] ?? m[2], s: 0, text: "", sendable: false, state: "starting", working: false, unacked: !!w.launch.unacked };
+      const m = /PI_TUI_WRITE_LOG=(?:'([^']*)'|(\\S+))/.exec(a[2]);
+      const o = p.omp = { log: m ? m[1] ?? m[2] : null, s: 0, text: "", sendable: false, state: "starting", working: false, fresh: !!w.launch.outOfSight };
       p.foreground = { pid: w.launch.pid, name: "omp", argv: ["omp"], cwd: p.cwd };
       p.session = w.launch.session;
-      write(o, { dir: "out", verb: "o", body: { id: "s:1", mode: "inline", title: "omp", role: "omp.session" } });
-      frame(o, [["add", "main", "s:1", null, { id: "main", k: "col" }], ["add", "dock", "s:1", null, { id: "dock", k: "col", c: [{ id: "b", k: "col" }, { id: "e", k: "col", c: [composer(o)] }] }], ["add", "layer", "s:1", null, { id: "layer", k: "col" }]]);
+      // omp's terminal setup: modes, queries, a picture's APC string and a
+      // clipboard write with its payload replaced.
+      emit(o, "\\x1b[?2004h\\x1b[c\\x1b]11;?\\x07\\x1b_Ga=q,i=31;AAAA\\x1b\\\\\\x1b]52;c;?\\x1b\\\\" + apc("q", { q: "hello", v: [1], app: "omp", ver: "19.3.0" }));
+      if (!w.launch.noSurface) {
+        write(o, "o", { id: "s:1", mode: "inline", title: "omp", role: "omp.session" });
+        const layout = [["add", "main", "s:1", null, { id: "main", k: "col" }], ["add", "dock", "s:1", null, { id: "dock", k: "col", c: [{ id: "b", k: "col" }, { id: "e", k: "col", c: [composer(o)] }] }], ["add", "layer", "s:1", null, { id: "layer", k: "col" }]];
+        if (w.launch.outOfSight) { frame(o, layout.slice(0, 2)); frame(o, layout.slice(2)); o.holdNext = 4500; }
+        else frame(o, layout);
+        o.cutNext = w.launch.cutMs || 0;
+      }
       p.states = [...(w.launch.states || ["idle"])];
       if (w.launch.failureAfterRun) w.failure = w.launch.failureAfterRun;
     }
@@ -220,8 +248,33 @@ const omp = (pid) => ({ pid, name: "omp", argv: ["omp", "--model", "m"], cwd: "/
 // working flag is all the shim reads of it.
 const orchestrator = () => ({ tab: 6, title: "TERN: orchestrate", cwd: "/repo", working: true, session: "/s/orch.jsonl", child: shell(1), foreground: omp(2) });
 
-// One line of omp's surface record, written at `t`.
-const recordLine = (t, dir, verb, body) => `${JSON.stringify({ t, dir, verb, params: null, body })}\n`;
+// omp's Surface Protocol message as omp writes it: an APC string, or chunks
+// of at most 64 body bytes sharing c=<id>, every chunk but the last carrying
+// m=1. A chunk never splits a UTF-8 sequence, nor starts with a segment a
+// reader would take for a parameter.
+function apc(verb, body) {
+  const bytes = Buffer.from(JSON.stringify(body));
+  if (bytes.length <= 64) return "\x1b_tsp;" + verb + ";" + bytes + "\x1b\\";
+  const id = Math.random().toString(36).slice(2, 8);
+  const cuttable = (at) => (bytes[at] & 0xc0) !== 0x80 && !/^[A-Za-z0-9_]+=[^]*;/.test(bytes.subarray(at).toString("latin1"));
+  let out = "";
+  for (let start = 0; start < bytes.length;) {
+    let end = Math.min(start + 64, bytes.length);
+    while (end < bytes.length && end > start + 1 && !cuttable(end)) end -= 1;
+    out += "\x1b_tsp;" + verb + ";c=" + id + ";" + (end < bytes.length ? "m=1;" : "") + bytes.subarray(start, end) + "\x1b\\";
+    start = end;
+  }
+  return out;
+}
+// Appends `text` to an omp write log. The log then reads as written a minute
+// ago, unless `fresh`.
+function appendLog(log, text, fresh) {
+  const fs = require("node:fs");
+  fs.appendFileSync(log, text);
+  if (fresh) return;
+  const minuteAgo = (Date.now() - 60_000) / 1000;
+  fs.utimesSync(log, minuteAgo, minuteAgo);
+}
 // omp's ask dialog, in the composer's place.
 const DIALOG = [["add", "u", "e", null, { id: "u", k: "col", p: { role: "omp.editor.ask" } }], ["del", "j"]];
 
@@ -236,7 +289,7 @@ function world(t, panes, extra = {}) {
   const clockFile = join(dir, "clock.json");
   const clockModule = join(dir, "clock.cjs");
   if (fakeTime) writeFileSync(clockModule, `
-    let now = 0;
+    let now = Date.now();
     const sleeps = [];
     Date.now = () => now;
     Atomics.wait = (_array, _index, _value, ms) => {
@@ -263,22 +316,24 @@ function world(t, panes, extra = {}) {
     calls: () => read().calls,
     sleeps: () => JSON.parse(readFileSync(clockFile, "utf8")),
     edit(fn) { const w = read(); fn(w); writeFileSync(file, JSON.stringify(w)); },
-    // Appends a frame of `ops` for surface `sf` to the record of the omp in
-    // `pane`, acknowledged unless `acked` is false, `t` ms after now.
-    frame(pane, ops, { acked = true, t = 0, sf = "s:1" } = {}) {
+    // Appends a frame of `ops` for surface `sf` to the write log of the omp in
+    // `pane`; a `fresh` one leaves the log's time as it is.
+    frame(pane, ops, { sf = "s:1", fresh = false } = {}) {
       const w = read();
       const o = w.panes[pane].omp;
       o.s += 1;
-      const at = Date.now() + t;
-      appendFileSync(o.record, recordLine(at, "out", "f", { sf, s: o.s, ops }));
-      if (acked) appendFileSync(o.record, recordLine(at, "in", "e", { ev: "ack", sf, s: o.s }));
+      appendLog(o.log, apc("f", { sf, s: o.s, ops }), fresh);
       writeFileSync(file, JSON.stringify(w));
     },
     // Appends a message other than a frame, such as a surface's open or close.
     message(pane, verb, body) {
-      appendFileSync(read().panes[pane].omp.record, recordLine(Date.now(), "out", verb, body));
+      appendLog(read().panes[pane].omp.log, apc(verb, body));
     },
-    record: (pane) => read().panes[pane].omp.record,
+    // Appends bytes as they are, such as terminal output.
+    raw(pane, text) {
+      appendLog(read().panes[pane].omp.log, text);
+    },
+    log: (pane) => read().panes[pane].omp.log,
   };
 }
 
@@ -308,14 +363,14 @@ test("pane split opens a shell block beside the target and returns its id", (t) 
   assert.ok(!w.calls().some((c) => c[0] === "focus"), "--no-focus keeps the caller focused");
 });
 
-test("agent start launches native omp recording its surface, and the name then resolves to it", (t) => {
+test("agent start launches native omp writing its pane's output to a log, and the name then resolves to it", (t) => {
   const w = lane(t);
   const r = w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50", "--", "--model", "omniroute/opus-5.5", "--config", "/a dir/omp-worker.yml");
   assert.equal(r.code, 0, r.stderr);
   const run = w.calls().find((c) => c[0] === "run");
-  const record = w.record(50);
-  assert.ok(record.startsWith(join(w.stateDir, "records") + "/"), record);
-  assert.deepEqual(run, ["run", "50", `PI_TUI_NATIVE=1 PI_TUI_TSP_RECORD=${record} omp --model omniroute/opus-5.5 --config '/a dir/omp-worker.yml'`]);
+  const log = w.log(50);
+  assert.ok(log.startsWith(join(w.stateDir, "logs") + "/"), log);
+  assert.deepEqual(run, ["run", "50", `PI_TUI_NATIVE=1 PI_TUI_WRITE_LOG=${log} omp --model omniroute/opus-5.5 --config '/a dir/omp-worker.yml'`]);
   const got = w.run("agent", "get", "app-work-1-1");
   assert.equal(got.code, 0, got.stderr);
   assert.equal(got.json.result.agent.pane_id, "50");
@@ -361,17 +416,18 @@ test("agent start reports agent_not_ready when omp opens on a dialog, and keeps 
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
 });
 
-test("agent start times out when omp never comes up, or never records its surface", (t) => {
+test("agent start times out when omp never comes up, or its write log shows no session surface", (t) => {
   const w = lane(t, { launch: null });
   const r = w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50", "--timeout", "600");
   assert.equal(r.code, 1);
   assert.equal(r.error.code, "timeout");
   assert.match(r.error.message, /app-work-1-1 was not kept/);
   assert.equal(w.run("agent", "get", "app-work-1-1").error?.code, "agent_not_found");
-  const silent = lane(t, { launch: { ...ready, noRecord: true } });
+  const silent = lane(t, { launch: { ...ready, noSurface: true } });
   const s = silent.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50", "--timeout", "600");
   assert.equal(s.error?.code, "timeout");
-  assert.match(s.error.message, /surface record/);
+  assert.ok(s.error.message.includes(`(write log ${silent.log(50)})`), s.error.message);
+  assert.match(s.error.message, /its write log shows no omp session surface/);
   assert.match(s.error.message, /was not kept/);
   assert.equal(silent.run("agent", "get", "app-work-1-1").error?.code, "agent_not_found");
 });
@@ -436,8 +492,8 @@ test("a start timeout does not keep the name once the pane holds a process other
   }
 });
 
-test("a start timeout never names a foreign omp first seen before this launch wrote a record", (t) => {
-  const w = lane(t, { fakeTime: true, launch: { ...ready, noRecord: true } });
+test("a start timeout never names a foreign omp first seen before this launch's write log showed its surface", (t) => {
+  const w = lane(t, { fakeTime: true, launch: { ...ready, noSurface: true } });
   w.edit((x) => { x.panes[50].otherOmpAfterInspects = 1; });
   const r = w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50", "--timeout", "1s");
   assert.equal(r.error?.code, "timeout", r.stderr);
@@ -473,14 +529,14 @@ test("a start timeout keeps its error code when checking a stale name fails", (t
   assert.equal(w.run("agent", "get", "app-work-1-1").error?.code, "agent_not_found");
 });
 
-test("a timed-out worker keeps its name across another start when its established record disappears and its process query fails", (t) => {
+test("a timed-out worker keeps its name across another start when its established write log disappears and its process query fails", (t) => {
   const w = lane(t, { fakeTime: true, launch: { ...ready, states: Array(20).fill(null) } });
   const started = w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50", "--timeout", "1s");
   assert.equal(started.error?.code, "timeout", started.stderr);
   assert.match(started.error.message, /was kept/);
-  const record = JSON.parse(readFileSync(join(w.stateDir, "names", "app-work-1-1.json"), "utf8")).record;
-  rmSync(record);
-  assert.ok(!existsSync(record));
+  const log = JSON.parse(readFileSync(join(w.stateDir, "names", "app-work-1-1.json"), "utf8")).log;
+  rmSync(log);
+  assert.ok(!existsSync(log));
   w.edit((x) => {
     x.panes[51] = { tab: 6, title: "zsh", cwd: "/repo/wt", child: shell(61), foreground: shell(61) };
     x.panes[50].processFails = 1;
@@ -489,8 +545,8 @@ test("a timed-out worker keeps its name across another start when its establishe
   const other = w.run("agent", "start", "app-work-1-2", "--kind", "omp", "--pane", "51");
   assert.equal(other.code, 0, other.stderr);
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pid, 4242);
-  writeFileSync(record, readFileSync(w.record(51)));
-  w.edit((x) => { x.panes[50].omp.record = record; });
+  writeFileSync(log, readFileSync(w.log(51)));
+  w.edit((x) => { x.panes[50].omp.log = log; });
   assert.equal(w.run("agent", "prompt", "app-work-1-1", "go").code, 0);
 });
 
@@ -503,13 +559,13 @@ test("a start whose launch fails does not keep the name, and says so", (t) => {
   assert.ok(!existsSync(join(w.stateDir, "names", "app-work-1-1.json")));
 });
 
-test("a name is cleared once its omp exits, and its surface record goes with it", (t) => {
+test("a name is cleared once its omp exits, and its write log goes with it", (t) => {
   const w = lane(t);
   w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50");
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].foreground = shell(60); });
   assert.equal(w.run("agent", "get", "app-work-1-1").error.code, "agent_not_found");
-  assert.ok(!existsSync(record), "the record of the exited worker was removed");
+  assert.ok(!existsSync(log), "the write log of the exited worker was removed");
 });
 
 test("a name does not follow a later omp in the same pane", (t) => {
@@ -527,7 +583,7 @@ test("agent rename refuses a name another live agent holds", (t) => {
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.pane_id, "50");
 });
 
-test("a renamed worker keeps reading its own surface record", (t) => {
+test("a renamed worker keeps reading its own write log", (t) => {
   const w = worker(t);
   assert.equal(w.run("agent", "rename", "app-work-1-1", "app-work-1-2").code, 0);
   w.frame(50, DIALOG);
@@ -791,12 +847,12 @@ test("a worker that suspends its surface shows no state: get reads unknown, a wa
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "idle");
 });
 
-test("a worker whose surface record is gone shows no state", (t) => {
+test("a worker whose write log is gone shows no state", (t) => {
   const w = worker(t);
-  rmSync(w.record(50));
+  rmSync(w.log(50));
   rmSync(join(w.stateDir, "replays"), { recursive: true, force: true });
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "unknown");
-  assert.match(w.run("agent", "wait", "app-work-1-1").error?.message, /no surface record/);
+  assert.match(w.run("agent", "wait", "app-work-1-1").error?.message, /no write log at /);
 });
 
 test("agent read prints Tern's capture of the chat, then the dock as text", (t) => {
@@ -880,70 +936,92 @@ test("a dialog omp has hidden until the answer is ready still reads as blocked",
   assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
 });
 
-// Appends, `after` ms from now, the frame omp sends at `at` ms from now.
-function flushLater(w, after, at, ops, sf = "s:1") {
-  const line = recordLine(Date.now() + at, "out", "f", { sf, s: 99, ops });
-  spawn(process.execPath, ["-e", `setTimeout(() => require("node:fs").appendFileSync(${JSON.stringify(w.record(50))}, ${JSON.stringify(line)}), ${after})`], { detached: true, stdio: "ignore" }).unref();
+// Appends, `after` ms from now, a frame omp held back, leaving the log's time
+// as the append sets it.
+function flushLater(w, after, ops, sf = "s:1") {
+  const text = apc("f", { sf, s: 99, ops });
+  spawn(process.execPath, ["-e", `setTimeout(() => require("node:fs").appendFileSync(${JSON.stringify(w.log(50))}, ${JSON.stringify(text)}), ${after})`], { detached: true, stdio: "ignore" }).unref();
 }
 const timed = (fn) => { const started = Date.now(); const value = fn(); return [value, Date.now() - started]; };
+const WORKING = [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]];
 
 // omp sends no more than two frames Tern has not acknowledged; a pane out of
 // sight acknowledges none, and omp sends what it held five seconds after the
-// oldest unacknowledged frame, counting every earlier frame as acknowledged.
-test("a read waits for the frames omp holds back while its pane is out of sight", (t) => {
+// oldest unacknowledged frame. The log holds no acknowledgement, so two frames
+// written within those five seconds may be holding others back.
+test("a read reports the frames omp holds back while its pane is out of sight, though they land after the read starts", (t) => {
   const w = worker(t);
-  w.frame(50, [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]], { acked: false, t: -2500 });
-  w.frame(50, [], { acked: false, t: -2400 });
-  flushLater(w, 600, 2500, DIALOG);
+  w.frame(50, WORKING, { fresh: true });
+  w.frame(50, [], { fresh: true });
+  flushLater(w, 3500, DIALOG);
   const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
-  assert.equal(r.json.result.agent.agent_status, "blocked");
-  assert.ok(took >= 500, "the read waited for the held frames");
+  assert.equal(r.json?.result.agent.agent_status, "blocked", r.stderr);
+  assert.ok(took >= 3000, `the read waited for the held frames (${took}ms)`);
 });
 
-// While omp keeps drawing in a pane out of sight, it sends two frames, holds
-// the rest for five seconds, sends them, and holds again: here, pairs stamped
-// five seconds apart, all in the record before the read starts.
+// While omp keeps drawing in a pane out of sight, its log keeps growing past
+// the end of the read: here, two frames a second.
 test("a read of a worker that keeps drawing out of sight returns within one hold", (t) => {
   const w = worker(t);
-  w.frame(50, [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]], { acked: false, t: -3000 });
-  w.frame(50, [], { acked: false, t: -2900 });
-  for (const at of [2100, 2100, 7200, 7200]) w.frame(50, [], { acked: false, t: at });
+  w.frame(50, WORKING, { fresh: true });
+  const pair = JSON.stringify(apc("f", { sf: "s:1", s: 99, ops: [] }).repeat(2));
+  spawn(process.execPath, ["-e", `const fs = require("node:fs"); const t = setInterval(() => { try { fs.appendFileSync(${JSON.stringify(w.log(50))}, ${pair}); } catch { clearInterval(t); } }, 1000); setTimeout(() => clearInterval(t), 12_000);`], { detached: true, stdio: "ignore" }).unref();
   const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
   assert.equal(r.json?.result.agent.agent_status, "working", r.stderr);
   assert.ok(took < 8000, `the read waited out one hold, not every later one (${took}ms)`);
 });
 
-test("a frame omp sends after its timeout starts a new count of held frames", (t) => {
+test("a read of a log quiet for longer than omp holds frames back returns without waiting", (t) => {
   const w = worker(t);
-  w.frame(50, [], { acked: false, t: -9000 });
-  w.frame(50, [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]], { acked: false, t: -2500 });
-  w.frame(50, [], { acked: false, t: -2400 });
-  flushLater(w, 600, 2500, DIALOG);
-  assert.equal(w.run("agent", "get", "app-work-1-1").json.result.agent.agent_status, "blocked");
+  w.frame(50, WORKING, { fresh: true });
+  w.frame(50, [], { fresh: true });
+  const quiet = (Date.now() - 6000) / 1000;
+  utimesSync(w.log(50), quiet, quiet);
+  const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
+  assert.equal(r.json?.result.agent.agent_status, "working", r.stderr);
+  assert.ok(took < 3000, `no wait for frames omp already sent (${took}ms)`);
 });
 
-test("frames older than omp's acknowledgement timeout count as sent", (t) => {
+test("a read after one new frame does not wait, since omp holds frames back only behind two", (t) => {
   const w = worker(t);
-  w.frame(50, [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]], { acked: false, t: -9000 });
-  w.frame(50, [], { acked: false, t: -8000 });
+  w.frame(50, WORKING);
+  assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.agent_status, "working");
+  w.frame(50, [["del", "q"]], { fresh: true });
   const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
-  assert.equal(r.json.result.agent.agent_status, "working");
-  assert.ok(took < 3000, "no wait for frames omp already sent");
+  assert.equal(r.json?.result.agent.agent_status, "idle", r.stderr);
+  assert.ok(took < 3000, `no wait behind a single recent frame (${took}ms)`);
 });
 
-test("frames Tern acknowledged are not waited for, on the session or a full-screen surface", (t) => {
+test("a worker started out of sight reaches idle within the default start timeout", (t) => {
+  const w = lane(t, { launch: { ...ready, outOfSight: true } });
+  const [r, took] = timed(() => w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50"));
+  assert.equal(r.json?.result.agent.agent_status, "idle", r.stderr);
+  assert.ok(took >= 4000, `the start waited for the frame omp held (${took}ms)`);
+});
+
+test("agent start reads omp's messages in chunks among terminal output, and a frame cut off inside its APC string once it is whole", (t) => {
+  const w = lane(t, { launch: { ...ready, cutMs: 800 } });
+  const [r, took] = timed(() => w.run("agent", "start", "app-work-1-1", "--kind", "omp", "--pane", "50"));
+  assert.equal(r.json?.result.agent.agent_status, "idle", r.stderr);
+  assert.ok(took >= 700, `the start waited for the rest of the frame (${took}ms)`);
+  assert.match(readFileSync(w.log(50), "latin1"), /\x1b_tsp;f;c=\w+;m=1;/, "omp sent a frame in chunks");
+});
+
+test("bytes outside omp's Surface Protocol messages never change the replayed state", (t) => {
   const w = worker(t);
-  w.frame(50, [["add", "q", "b", null, { id: "q", k: "row", p: { role: "omp.working" } }]]);
-  w.frame(50, []);
-  const [r, took] = timed(() => w.run("agent", "get", "app-work-1-1"));
-  assert.equal(r.json.result.agent.agent_status, "working");
-  assert.ok(took < 3000, "no wait for acknowledged session frames");
-  w.message(50, "o", { id: "s:2", mode: "screen", role: "omp.session" });
-  w.frame(50, [], { sf: "s:2" });
-  w.frame(50, [], { sf: "s:2" });
-  const [s, screenTook] = timed(() => w.run("agent", "get", "app-work-1-1"));
-  assert.equal(s.json.result.agent.agent_status, "blocked");
-  assert.ok(screenTook < 3000, "no wait for acknowledged full-screen frames");
+  w.edit((x) => { x.panes[50].screen = ""; });
+  const working = JSON.stringify({ sf: "s:1", s: 90, ops: WORKING });
+  w.raw(50, [
+    "\x1b[2J\x1b[1;1Hplain output\r\n",
+    "\x1b]52;c;?\x07",
+    `\x1b_Gf;${working}\x1b\\`,
+    `\x1b_tspx;f;${working}\x1b\\`,
+    "\x1b_\x1b\\",
+    `\x1b_tsp;f;${working}\x1b[0m`,
+  ].join(""));
+  w.frame(50, [["text", "j.line/input", "append", "after"]]);
+  assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.agent_status, "idle");
+  assert.equal(w.run("agent", "read", "app-work-1-1", "--source", "visible").stdout, "> after\n");
 });
 
 test("agent send-keys maps Herdr key names onto Tern's, and checks every key before sending", (t) => {
@@ -1179,7 +1257,7 @@ test("a prompt whose --timeout runs out while the daemon is busy at the gate rep
 
 test("a prompt gate's busy process read preserves the caller timeout and worker", (t) => {
   const w = worker(t, { fakeTime: true });
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => {
     x.panes[50].afterEnter = Array(20).fill("working");
     x.panes[50].failureAfterEnter = { command: "process", skip: 1, remaining: 1000, message: "os error 35" };
@@ -1191,7 +1269,7 @@ test("a prompt gate's busy process read preserves the caller timeout and worker"
   assert.equal(w.calls().at(-1)[0], "process", "timeout propagates before a fresh inspect");
   assert.deepEqual(sends(w), [["send", "50", "paste", "go"], ["send", "50", "keys", "Enter"]]);
   assert.equal(w.read().panes[50].prompts, 1);
-  assert.ok(existsSync(record));
+  assert.ok(existsSync(log));
   w.edit((x) => { x.failure.remaining = 0; });
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pane_id, "50");
 });
@@ -1253,14 +1331,14 @@ test("a pane missing from one inspect fails the prompt before the paste, and kee
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.agent_status, "idle", "the worker is still reachable by name");
 });
 
-test("agent get by name reports a failed process query without losing the worker or its record", (t) => {
+test("agent get by name reports a failed process query without losing the worker or its write log", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].processFails = 1; });
   const r = w.run("agent", "get", "app-work-1-1");
   assert.equal(r.code, 1);
   assert.deepEqual(r.error, { code: "tern_failed", message: "tern process: the session daemon did not answer" });
-  assert.ok(existsSync(record), "an unavailable process query does not remove the surface record");
+  assert.ok(existsSync(log), "an unavailable process query does not remove the write log");
   const recovered = w.run("agent", "get", "app-work-1-1");
   assert.equal(recovered.code, 0, recovered.stderr);
   assert.equal(recovered.json.result.agent.pane_id, "50");
@@ -1270,12 +1348,12 @@ test("agent get by name reports a failed process query without losing the worker
 
 test("agent get by pane propagates process failure and preserves named recovery", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].processFails = 1; });
   const r = w.run("agent", "get", "50");
   assert.equal(r.code, 1);
   assert.deepEqual(r.error, { code: "tern_failed", message: "tern process: the session daemon did not answer" });
-  assert.ok(existsSync(record));
+  assert.ok(existsSync(log));
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pane_id, "50");
 });
 
@@ -1330,32 +1408,32 @@ test("agent send-keys propagates a failed lookup before sending keys", (t) => {
   assert.deepEqual(sends(w), []);
 });
 
-test("agent wait reports persistent process failure while retaining the name and record", (t) => {
+test("agent wait reports persistent process failure while retaining the name and write log", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].processFails = 100; });
   const r = w.run("agent", "wait", "app-work-1-1", "--timeout", "1000");
   assert.equal(r.code, 1);
   assert.equal(r.error?.code, "tern_failed");
-  assert.ok(existsSync(record));
+  assert.ok(existsSync(log));
   w.edit((x) => { x.panes[50].processFails = 0; });
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pane_id, "50");
 });
 
 test("agent get treats a pane absent from fresh inspect after process failure as absent", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].processFails = 1; x.panes[50].missingOnInspect = 2; });
   const r = w.run("agent", "get", "app-work-1-1");
   assert.equal(r.code, 1);
   assert.equal(r.error?.code, "agent_not_found");
-  assert.ok(existsSync(record));
+  assert.ok(existsSync(log));
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pane_id, "50");
 });
 
 test("a pane absent from fresh inspect keeps its name even when a later process query shows a shell", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   const name = join(w.stateDir, "names", "app-work-1-1.json");
   // The fresh inspect after the failed process query omits the pane while omp
   // has left it, so only a stale view would go on to ask Tern for its foreground.
@@ -1364,11 +1442,11 @@ test("a pane absent from fresh inspect keeps its name even when a later process 
   assert.equal(r.code, 1);
   assert.equal(r.error?.code, "agent_not_found");
   assert.ok(existsSync(name), "a pane absent from inspect keeps its name");
-  assert.ok(existsSync(record), "a pane absent from inspect keeps its surface record");
+  assert.ok(existsSync(log), "a pane absent from inspect keeps its write log");
   // Once inspect shows the pane again with a shell in front, the name is cleared.
   assert.equal(w.run("agent", "get", "app-work-1-1").error?.code, "agent_not_found");
   assert.ok(!existsSync(name));
-  assert.ok(!existsSync(record));
+  assert.ok(!existsSync(log));
 });
 
 test("agent list omits a pane absent from fresh inspect after process failure", (t) => {
@@ -1476,12 +1554,12 @@ test("agent prompt propagates process lookup failure before paste without sendin
 
 test("agent wait propagates process failure after it has begun waiting", (t) => {
   const w = worker(t);
-  const record = w.record(50);
+  const log = w.log(50);
   w.edit((x) => { x.panes[50].states = Array(20).fill("working"); x.failure = { command: "process", remaining: 100, skip: 2, message: "the session daemon did not answer" }; });
   const r = w.run("agent", "wait", "app-work-1-1", "--timeout", "2000");
   assert.equal(r.code, 1);
   assert.equal(r.error?.code, "tern_failed");
-  assert.ok(existsSync(record));
+  assert.ok(existsSync(log));
   w.edit((x) => { x.failure.remaining = 0; });
   assert.equal(w.run("agent", "get", "app-work-1-1").json?.result.agent.pane_id, "50");
 });
@@ -1524,21 +1602,21 @@ test("agent prompt --wait gives the first skill prompt time to start ten seconds
   assert.ok(took > 9500, `the first prompt waited for the delayed turn (${took}ms)`);
 });
 
-test("a legacy v3 replay cache at EOF recounts skill cards", (t) => {
+test("a replay saved by an earlier version is rebuilt from the log, recounting skill cards", (t) => {
   const w = worker(t);
   w.frame(50, [["add", "legacy-skill", "main", null, { id: "legacy-skill", k: "card", p: { role: "omp.skill" } }]]);
   assert.equal(w.run("agent", "get", "app-work-1-1").code, 0);
   const cache = join(w.stateDir, "replays", readdirSync(join(w.stateDir, "replays"))[0]);
   const doc = JSON.parse(readFileSync(cache, "utf8"));
   assert.equal(doc.prompts, 1);
-  assert.equal(doc.offset, Buffer.byteLength(readFileSync(w.record(50))));
-  doc.v = 3;
+  assert.equal(doc.offset, Buffer.byteLength(readFileSync(w.log(50))));
+  doc.v = 4;
   doc.prompts = 0;
   writeFileSync(cache, JSON.stringify(doc));
 
   const r = w.run("agent", "get", "app-work-1-1");
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(JSON.parse(readFileSync(cache, "utf8")).prompts, 1, "legacy count must be refreshed");
+  assert.equal(JSON.parse(readFileSync(cache, "utf8")).prompts, 1, "the old replay's count must be rebuilt");
 });
 
 test("agent prompt --wait reads a later skill turn that ended before its first read as done", (t) => {
@@ -1649,12 +1727,12 @@ test("a read waits for the frames omp holds back for a full-screen surface too",
   const w = worker(t);
   w.edit((x) => { x.panes[50].screen = ""; });
   w.message(50, "o", { id: "s:2", mode: "screen", role: "omp.session" });
-  w.frame(50, [["add", "main", "s:2", null, { id: "main", k: "col", c: [{ id: "w", k: "md", p: { text: "Loading" } }] }]], { sf: "s:2", acked: false, t: -2500 });
-  w.frame(50, [], { sf: "s:2", acked: false, t: -2400 });
-  flushLater(w, 600, 2500, [["set", "w", { text: "Pick a provider" }]], "s:2");
+  w.frame(50, [["add", "main", "s:2", null, { id: "main", k: "col", c: [{ id: "w", k: "md", p: { text: "Loading" } }] }]], { sf: "s:2", fresh: true });
+  w.frame(50, [], { sf: "s:2", fresh: true });
+  flushLater(w, 1000, [["set", "w", { text: "Pick a provider" }]], "s:2");
   const [r, took] = timed(() => w.run("agent", "read", "app-work-1-1", "--source", "visible"));
   assert.equal(r.stdout, "Pick a provider\n");
-  assert.ok(took < 2000, `the read returned once omp sent what it held (${took}ms)`);
+  assert.ok(took >= 900, `the read waited for the held frame (${took}ms)`);
 });
 
 test("agent read leaves out the dock of a worker that closed its surface", (t) => {
@@ -1687,13 +1765,13 @@ test("agent start does not interrupt a shell that is still loading its rc file",
   assert.ok(!w.read().panes[50].rcAborted, "the rc file ran to its end");
 });
 
-test("agent start clears the names of workers that left, and the records no name holds once still for ten minutes", (t) => {
+test("agent start clears the names of workers that left, and the write logs no name holds once still for ten minutes", (t) => {
   const sh = (pid) => ({ tab: 6, title: "zsh", cwd: "/r", child: shell(pid), foreground: shell(pid) });
   const w = world(t, { 13: orchestrator(), 50: sh(60), 51: sh(61), 52: sh(62), 53: sh(63), 54: sh(64) }, { launch: ready });
   const start = (name, pane, pid) => {
     w.edit((x) => { x.launch = { ...ready, pid }; });
     assert.equal(w.run("agent", "start", name, "--kind", "omp", "--pane", pane).code, 0);
-    return w.record(pane);
+    return w.log(pane);
   };
   const old = (Date.now() - 11 * 60_000) / 1000;
   const live = start("app-work-1-1", "50", 4001);
@@ -1704,27 +1782,27 @@ test("agent start clears the names of workers that left, and the records no name
   const unseenStill = start("app-work-1-4", "53", 4004);
   w.edit((x) => { delete x.panes[52]; delete x.panes[53]; });
   utimesSync(unseenStill, old, old);
-  const records = join(w.stateDir, "records");
-  writeFileSync(join(records, "77-1-1.jsonl"), "");
-  utimesSync(join(records, "77-1-1.jsonl"), old, old);
-  writeFileSync(join(records, "78-1-1.jsonl"), "");
+  const logs = join(w.stateDir, "logs");
+  writeFileSync(join(logs, "77-1-1.log"), "");
+  utimesSync(join(logs, "77-1-1.log"), old, old);
+  writeFileSync(join(logs, "78-1-1.log"), "");
   start("app-work-1-5", "54", 4005);
-  assert.ok(existsSync(live), "a still record of a live worker was kept");
-  assert.ok(!existsSync(left), "the record of a worker whose omp left its pane was removed");
-  assert.ok(existsSync(unseen), "a fresh record of a pane Tern does not find was kept");
-  assert.ok(!existsSync(unseenStill), "a still record of a pane Tern does not find was removed");
-  assert.ok(!existsSync(join(records, "77-1-1.jsonl")), "a still record no name holds was removed");
-  assert.ok(existsSync(join(records, "78-1-1.jsonl")), "a record changed lately was kept");
+  assert.ok(existsSync(live), "a still log of a live worker was kept");
+  assert.ok(!existsSync(left), "the log of a worker whose omp left its pane was removed");
+  assert.ok(existsSync(unseen), "a fresh log of a pane Tern does not find was kept");
+  assert.ok(!existsSync(unseenStill), "a still log of a pane Tern does not find was removed");
+  assert.ok(!existsSync(join(logs, "77-1-1.log")), "a still log no name holds was removed");
+  assert.ok(existsSync(join(logs, "78-1-1.log")), "a log changed lately was kept");
   assert.deepEqual(readdirSync(join(w.stateDir, "names")).sort(), ["app-work-1-1.json", "app-work-1-3.json", "app-work-1-5.json"]);
 });
 
-test("agent start sweeps a name whose record is absent once inspect no longer shows its pane", (t) => {
+test("agent start sweeps a name whose write log is absent once inspect no longer shows its pane", (t) => {
   const w = worker(t);
-  const record = w.record(50);
-  rmSync(record);
+  const log = w.log(50);
+  rmSync(log);
   assert.equal(w.run("pane", "close", "50").code, 0);
   const pane = w.run("pane", "split", "13", "--direction", "down").json.result.pane.pane_id;
   const started = w.run("agent", "start", "app-work-1-2", "--kind", "omp", "--pane", pane);
   assert.equal(started.code, 0, started.stderr);
-  assert.ok(!existsSync(join(w.stateDir, "names", "app-work-1-1.json")), "a closed pane without a record leaves no orphan name");
+  assert.ok(!existsSync(join(w.stateDir, "names", "app-work-1-1.json")), "a closed pane without a write log leaves no orphan name");
 });
