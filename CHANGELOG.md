@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- `ship-pr`: handles review feedback before it merges, with `babysit-pr`'s helper and procedure: it fixes, answers, or declines each review comment, waits five minutes for a late reviewer, and leaves the PR unmerged on an item that needs a human. A review that arrived after the merge used to go unread.
+- `babysit-pr`: holds `ready` while a review bot keeps 👀 on the PR, as Codex does while its review runs.
+
 ## [0.25.2] - 2026-12-04
 
 ### Fixed
