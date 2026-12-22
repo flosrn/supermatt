@@ -500,7 +500,7 @@ for (const count of [0, 3, 5, 7]) {
     });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
+    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT | --linear PROJECT_ID] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
   });
 }
 
@@ -518,7 +518,7 @@ for (const [name, localArgs] of [
     });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
+    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT | --linear PROJECT_ID] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
   });
 }
 
@@ -570,6 +570,64 @@ for (const [name, filterArgs] of [
     });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
+    assert.equal(result.stderr, "usage: next-issue.mjs [--local ROOT | --linear PROJECT_ID] [--only KEY[,KEY...]] READY BUG TRIAGE LIGHT STANDARD HEAVY\n");
   });
 }
+
+function linearQueue(rows, options = []) {
+  const script = fileURLToPath(new URL("../skills/orchestrate/scripts/next-issue.mjs", import.meta.url));
+  const args = [script, "--linear", "project-id", ...options, "build", "defect", "assess", "small", "normal", "large"];
+  return execFileSync(process.execPath, args, {
+    env: { PATH: "" }, encoding: "utf8", input: JSON.stringify(rows), stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+const linearIssue = (id, changes = {}) => ({
+  id, projectId: "project-id", title: id, statusType: "unstarted", assigneeId: null,
+  labels: ["build"], blockerStates: [], childStates: [], ...changes,
+});
+
+test("Linear queue preserves team identifiers, project scope, assignment and stage priority", () => {
+  const rows = [
+    linearIssue("UX-2", { labels: ["build", "small", "large"] }), linearIssue("ENG-2", { labels: ["build", "normal"] }),
+    linearIssue("ENG-3", { labels: ["defect", "assess"] }),
+    linearIssue("UX-4", { implementationSpec: true, childStates: ["completed"], title: "Spec\nA" }),
+    linearIssue("EXT-1", { projectId: "another-project" }),
+    linearIssue("UX-5", { assigneeId: "someone" }),
+    linearIssue("ENG-6", { statusType: "canceled" }),
+  ];
+  assert.equal(linearQueue(rows), "UX-4\tSpec A\tspec\tnone\nENG-3\tENG-3\ttriage\tnone\nENG-2\tENG-2\tready\tstandard\nUX-2\tUX-2\tready\tinvalid\n");
+  assert.equal(linearQueue(rows, ["--only", "ENG-2,UX-4"]), "UX-4\tSpec A\tspec\tnone\nENG-2\tENG-2\tready\tstandard\n");
+  assert.throws(() => linearQueue(rows, ["--local", "."]), /usage: next-issue\.mjs/);
+});
+
+test("only completed Linear blockers and children release work", () => {
+  for (const field of ["blockerStates", "childStates"]) {
+    for (const state of ["started", "canceled", null, "unknown"]) {
+      assert.equal(linearQueue([linearIssue("ENG-2", { implementationSpec: true, [field]: ["completed", state] })]), "");
+    }
+  }
+  assert.match(linearQueue([linearIssue("ENG-2", { blockerStates: ["completed"] })]), /ready/);
+});
+
+test("incomplete Linear snapshots fail selection", () => {
+  for (const field of ["assigneeId", "labels", "blockerStates", "childStates", "projectId"]) {
+    const row = linearIssue("ENG-2");
+    delete row[field];
+    assert.throws(() => linearQueue([row]), /Invalid Linear/);
+  }
+});
+
+test("a repeated Linear identity invalidates a contradictory snapshot", () => {
+  const blocked = linearIssue("ENG-2", { blockerStates: ["started"] });
+  assert.throws(() => linearQueue([blocked, linearIssue("ENG-2")]), /Invalid Linear issue snapshot: ENG-2/);
+});
+
+test("completed decision children do not turn a Wayfinder map into an implementation spec", () => {
+  const map = linearIssue("ENG-2", { labels: ["wayfinder:map"], implementationSpec: true, childStates: ["completed"] });
+  assert.equal(linearQueue([map]), "");
+});
+
+test("an ordinary Linear parent is not a spec even when all children completed", () => {
+  assert.equal(linearQueue([linearIssue("ENG-2", { childStates: ["completed"] })]), "");
+});

@@ -13,7 +13,11 @@ function fail(message) {
 }
 
 function inside(root, path) {
-  const rel = relative(realpathSync(root), realpathSync(path));
+  return withinPath(realpathSync(root), realpathSync(path));
+}
+
+function withinPath(root, path) {
+  const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
@@ -285,7 +289,7 @@ function codexToolError(item) {
   return "";
 }
 
-function genericRecords(path, host, main, cwd) {
+function genericRecords(path, host, main, cwd, gaps) {
   const records = [];
   const entries = jsonl(path);
   if (host === "claude" && !entries.some(({ value }) =>
@@ -295,10 +299,20 @@ function genericRecords(path, host, main, cwd) {
   const workspaces = host === "claude"
     ? entries.flatMap(({ value }) => typeof value?.cwd === "string" ? [value.cwd] : [])
     : entries.flatMap(({ value }) => value?.type === "session_meta" && typeof value.payload?.cwd === "string" ? [value.payload.cwd] : []);
-  if (!workspaces.length || workspaces.some((workspace) => resolve(workspace) !== cwd)) {
+  const matchesWorkspace = (workspace, index) => {
+    if (host === "claude" && (!main || index > 0)) return isAbsolute(workspace) && withinPath(cwd, workspace);
+    return resolve(workspace) === cwd;
+  };
+  if (!workspaces.length || !workspaces.every(matchesWorkspace)) {
     fail(`unsupported or mismatched ${host} transcript at ${path}`);
   }
   for (const { line, value } of entries) {
+    if (host === "claude" && value?.type === "attachment" && value.attachment?.type === "queued_command") {
+      const prompt = text(value.attachment.prompt);
+      if (prompt) records.push({ line, kind: "user", text: prompt, timestamp: value.timestamp });
+      else gaps.push(`Claude queued_command at ${path}:${line} has no readable prompt`);
+      continue;
+    }
     const item = value?.payload && typeof value.payload === "object" ? value.payload : value;
     const message = item?.message && typeof item.message === "object" ? item.message : item;
     const failure = host === "codex" ? codexToolError(item) : "";
@@ -415,13 +429,13 @@ function evidence(host, cwd, requests) {
   const sessions = paths.flatMap((path) => {
     if (host === "cursor") return cursorSession(path);
     if (host === "omp") return ompSession(path, cwd, gaps);
-    const found = [{ path, records: genericRecords(path, host, true, cwd) }];
+    const found = [{ path, records: genericRecords(path, host, true, cwd, gaps) }];
     if (host === "claude") {
       const childRoot = path.slice(0, -extname(path).length);
       for (const child of files(join(childRoot, "subagents"), (file) => extname(file) === ".jsonl")) {
         if (!inside(childRoot, child)) fail(`path is outside the verified Claude child root: ${child}`);
         const canonical = realpathSync(child);
-        found.push({ path: canonical, records: genericRecords(canonical, host, false, cwd) });
+        found.push({ path: canonical, records: genericRecords(canonical, host, false, cwd, gaps) });
       }
     }
     return found;

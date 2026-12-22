@@ -60,6 +60,59 @@ test("Claude normalizes failed tool results", (t) => {
   ]);
 });
 
+for (const [folder, accepted] of [
+  ["/workspace/project/docs/specs", true],
+  ["/workspace/project/.claude/worktrees/topic", true],
+  ["/workspace/project-other", false],
+]) {
+  test(`Claude session moving to ${folder} is ${accepted ? "accepted" : "rejected"}`, (t) => {
+    const config = workspace(t);
+    const session = join(config, "projects", "session.jsonl");
+    mkdirSync(dirname(session));
+    const messages = ["/workspace/project", folder].map((cwd) => ({
+      sessionId: "session", cwd, type: "user", message: { role: "user", content: cwd },
+    }));
+    writeFileSync(session, messages.map((message) => JSON.stringify(message)).join("\n"));
+    const result = run(["--host", "claude", "--cwd", "/workspace/project", "--session", "session"], { CLAUDE_CONFIG_DIR: config });
+    if (accepted) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(texts(JSON.parse(result.stdout)), ["/workspace/project", folder]);
+    } else {
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /mismatched claude transcript/);
+    }
+  });
+}
+
+test("Claude includes a timestamped queued command as user evidence", (t) => {
+  const session = join(workspace(t), "session.jsonl");
+  const timestamp = "2026-11-30T13:00:00Z";
+  const messages = [
+    { cwd: "/workspace/project", type: "user", message: { role: "user", content: "Start" } },
+    { type: "attachment", timestamp, attachment: { type: "queued_command", prompt: "Worker finished" } },
+    { type: "attachment", attachment: { type: "queued_command" } },
+  ];
+  writeFileSync(session, messages.map((message) => JSON.stringify(message)).join("\n"));
+  const result = run(["--host", "claude", "--cwd", "/workspace/project", "--session", session]);
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.deepEqual(output.sessions[0].records[1], {
+    line: 2, kind: "user", text: "Worker finished", timestamp,
+  });
+  assert.equal(output.gaps.length, 1);
+  assert.ok(output.gaps[0].includes(`${realpathSync(session)}:3`));
+});
+
+test("Claude requires the main transcript to start at the requested root even for an explicit path", (t) => {
+  const session = join(workspace(t), "nested.jsonl");
+  writeFileSync(session, JSON.stringify({
+    cwd: "/workspace/project/nested", type: "user", message: { role: "user", content: "Nested session" },
+  }));
+  const result = run(["--host", "claude", "--cwd", "/workspace/project", "--session", session]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /mismatched claude transcript/);
+});
+
 test("Claude rejects a transcript from another workspace", (t) => {
   const home = workspace(t);
   const session = join(home, ".claude", "projects", "-workspace-other", "claude-session.jsonl");
@@ -900,7 +953,7 @@ for (const [host, metadata, message, envKey] of [
     if (host === "claude") {
       const child = join(directory, "original-filename", "subagents", "child.jsonl");
       mkdirSync(dirname(child), { recursive: true });
-      writeFileSync(child, JSON.stringify({ ...metadata, isSidechain: true, message: { role: "assistant", content: "Resumed Claude child" } }));
+      writeFileSync(child, JSON.stringify({ ...metadata, cwd: "/workspace/project/nested", isSidechain: true, message: { role: "assistant", content: "Resumed Claude child" } }));
     }
 
     const result = run(["--host", host, "--cwd", "/workspace/project", "--session", "resumed-session"], {
