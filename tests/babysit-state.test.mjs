@@ -87,6 +87,7 @@ function host({ prs = [], live = null, viewer = "me" } = {}) {
       return JSON.stringify({ data: { viewer: { login: viewer }, repository: { pullRequest } } });
     }
     if (group === "api" && verb === "user") return `${viewer}\n`;
+    if (group === "api" && verb.endsWith("/reactions?content=eyes&per_page=100")) return (live.eyesBots ?? []).map((login) => `${login}\n`).join("");
     // The Actions jobs API: each job of a workflow run, every attempt, with its attempt number.
     // A job whose attempt is null is one the API does not list.
     const jobs = /^repos\/acme\/app\/actions\/runs\/(\d+)\/jobs\?filter=all&per_page=100$/.exec(verb);
@@ -403,6 +404,15 @@ test("a review bot's 👀 holds ready until the bot takes it off; a person's �
   live.reactionGroups = eyes({ __typename: "User", login: "alice" });
   assert.deepEqual(look(NOW + 660_000).blockers, ["settling before ready"]);
   assert.equal(look(NOW + 960_000).outcome, "ready");
+});
+
+test("a review bot's 👀 past the first hundred reactors still holds ready", async (t) => {
+  const people = Array.from({ length: 100 }, (_, i) => ({ __typename: "User", login: `u${i}` }));
+  const { look } = babysat(t, {
+    reactionGroups: [{ content: "EYES", reactors: { pageInfo: { hasNextPage: true }, nodes: people } }],
+    eyesBots: ["chatgpt-codex-connector[bot]"],
+  });
+  assert.deepEqual(look(NOW).blockers, ["review running: chatgpt-codex-connector"]);
 });
 
 test("a needs-human thread blocks until someone resolves it", async (t) => {

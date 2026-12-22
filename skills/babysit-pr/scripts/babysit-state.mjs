@@ -301,7 +301,7 @@ const CHECKS = `contexts(first: 100) { pageInfo { hasNextPage endCursor } nodes 
   ... on StatusContext { context state targetUrl createdAt } } }`;
 const CORE = `query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) {
   number url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision
-  reactionGroups { content reactors(first: 100) { nodes { __typename ... on Bot { login } } } }
+  reactionGroups { content reactors(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on Bot { login } } } }
   baseRef { target { oid } refUpdateRule { requiredStatusCheckContexts } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { ${CHECKS} } } } } } } }`;
 const COMMENT_PAGE = "pageInfo { hasNextPage endCursor } nodes { id author { login } body url }";
@@ -447,8 +447,14 @@ export function observe(gh, repo, number) {
   // A review bot marks a review it is running with 👀 on the PR and takes it off when the
   // review ends (Codex: "reacts with 👀 while any review is running"). Only bots count: a
   // person's 👀 can stay forever.
-  const reviewing = (pr.reactionGroups ?? []).filter((g) => g.content === "EYES")
-    .flatMap((g) => g.reactors.nodes).filter((r) => r.__typename === "Bot" && r.login !== viewer.login).map((r) => r.login);
+  // Past one page of 👀, the REST list has every reactor; it names a bot `<login>[bot]`.
+  const eyes = (pr.reactionGroups ?? []).find((g) => g.content === "EYES");
+  const bots = !eyes ? []
+    : eyes.reactors.pageInfo?.hasNextPage
+      ? gh(["api", `repos/${repo}/issues/${number}/reactions?content=eyes&per_page=100`, "--paginate", "--jq", '.[] | select(.user.type == "Bot") | .user.login'])
+        .split("\n").filter(Boolean).map((login) => login.replace(/\[bot\]$/, ""))
+      : eyes.reactors.nodes.filter((r) => r.__typename === "Bot").map((r) => r.login);
+  const reviewing = [...new Set(bots)].filter((login) => login !== viewer.login);
 
   const feedback = [];
   for (const t of all(gh, repo, number, "reviewThreads")) {
