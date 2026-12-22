@@ -302,6 +302,7 @@ const CHECKS = `contexts(first: 100) { pageInfo { hasNextPage endCursor } nodes 
   ... on StatusContext { context state targetUrl createdAt } } }`;
 const CORE = `query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) {
   number url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision
+  reactionGroups { content reactors(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on Bot { login } } } }
   baseRef { target { oid } refUpdateRule { requiredStatusCheckContexts } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { ${CHECKS} } } } } } } }`;
 const COMMENT_PAGE = "pageInfo { hasNextPage endCursor } nodes { id author { login } body url }";
@@ -444,6 +445,18 @@ export function observe(gh, repo, number) {
   const required = new Set(pr.baseRef?.refUpdateRule?.requiredStatusCheckContexts ?? []);
   for (const rule of rules) if (rule.type === "required_status_checks") for (const c of rule.parameters.required_status_checks) required.add(c.context);
 
+  // A review bot marks a review it is running with 👀 on the PR and takes it off when the
+  // review ends (Codex: "reacts with 👀 while any review is running"). Only bots count: a
+  // person's 👀 can stay forever.
+  // Past one page of 👀, the REST list has every reactor; it names a bot `<login>[bot]`.
+  const eyes = (pr.reactionGroups ?? []).find((g) => g.content === "EYES");
+  const bots = !eyes ? []
+    : eyes.reactors.pageInfo?.hasNextPage
+      ? gh(["api", `repos/${repo}/issues/${number}/reactions?content=eyes&per_page=100`, "--paginate", "--jq", '.[] | select(.user.type == "Bot") | .user.login'])
+        .split("\n").filter(Boolean).map((login) => login.replace(/\[bot\]$/, ""))
+      : eyes.reactors.nodes.filter((r) => r.__typename === "Bot").map((r) => r.login);
+  const reviewing = [...new Set(bots)].filter((login) => login !== viewer.login);
+
   const feedback = [];
   for (const t of all(gh, repo, number, "reviewThreads")) {
     const comments = threadComments(gh, t).filter((c) => !ours(c, viewer.login));
@@ -460,7 +473,7 @@ export function observe(gh, repo, number) {
   return {
     number: pr.number, url: pr.url, state: pr.state, draft: pr.isDraft, head_ref: pr.headRefName, head: pr.headRefOid,
     base_ref: pr.baseRefName, base: pr.baseRef?.target?.oid ?? null, mergeable: pr.mergeable, merge_state: pr.mergeStateStatus,
-    review_decision: pr.reviewDecision, checks, required: [...required], feedback,
+    review_decision: pr.reviewDecision, checks, required: [...required], reviewing, feedback,
   };
 }
 
@@ -527,6 +540,7 @@ export function evaluate(state, seen, now) {
   if (seen.review_decision === "REVIEW_REQUIRED") human.push("review required");
   for (const n of missing) (headAge >= MISSING_CHECK_GRACE_SECONDS ? human : waiting).push(`required check missing: ${n}`);
   for (const n of running) waiting.push(`check running: ${n}`);
+  for (const login of seen.reviewing ?? []) waiting.push(`review running: ${login}`);
   for (const c of failing.filter((c) => c.handled === "rerun")) waiting.push(`rerun requested: ${c.name}`);
   if (seen.mergeable !== "MERGEABLE") waiting.push(`mergeable: ${seen.mergeable}`);
   if (!["CLEAN", "HAS_HOOKS", "UNSTABLE", "BEHIND", "DIRTY"].includes(seen.merge_state) && !human.length) {

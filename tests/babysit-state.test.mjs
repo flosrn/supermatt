@@ -80,12 +80,14 @@ function host({ prs = [], live = null, viewer = "me" } = {}) {
       else pullRequest = {
         number: p.number, url: p.url, state: p.state, isDraft: p.isDraft, headRefName: p.headRefName, headRefOid: p.headRefOid,
         baseRefName: p.baseRefName, mergeable: p.mergeable, mergeStateStatus: p.mergeStateStatus, reviewDecision: p.reviewDecision,
+        reactionGroups: p.reactionGroups ?? [],
         baseRef: { target: { oid: p.baseOid }, refUpdateRule: p.required.length ? { requiredStatusCheckContexts: p.required } : null },
         commits: { nodes: [{ commit: { oid: p.headRefOid, statusCheckRollup: { contexts: page(p.checks, []) } } }] },
       };
       return JSON.stringify({ data: { viewer: { login: viewer }, repository: { pullRequest } } });
     }
     if (group === "api" && verb === "user") return `${viewer}\n`;
+    if (group === "api" && verb.endsWith("/reactions?content=eyes&per_page=100")) return (live.eyesBots ?? []).map((login) => `${login}\n`).join("");
     // The Actions jobs API: each job of a workflow run, every attempt, with its attempt number.
     // A job whose attempt is null is one the API does not list.
     const jobs = /^repos\/acme\/app\/actions\/runs\/(\d+)\/jobs\?filter=all&per_page=100$/.exec(verb);
@@ -388,6 +390,29 @@ test("reopening a handled thread without changing comments keeps feedback pendin
   live.threads[0].isResolved = true;
   assert.deepEqual(look(NOW + 603_000).feedback, []);
   assert.equal(look(NOW + 903_000).outcome, "ready");
+});
+
+test("a review bot's 👀 holds ready until the bot takes it off; a person's 👀 does not", async (t) => {
+  const eyes = (...nodes) => [{ content: "EYES", reactors: { nodes } }];
+  const { live, look } = babysat(t, {
+    reactionGroups: eyes({ __typename: "Bot", login: "chatgpt-codex-connector" }, { __typename: "User", login: "alice" }),
+  });
+  const running = look(NOW);
+  assert.deepEqual([running.outcome, running.blockers], [null, ["review running: chatgpt-codex-connector"]]);
+  assert.equal(look(NOW + 600_000).outcome, null);
+
+  live.reactionGroups = eyes({ __typename: "User", login: "alice" });
+  assert.deepEqual(look(NOW + 660_000).blockers, ["settling before ready"]);
+  assert.equal(look(NOW + 960_000).outcome, "ready");
+});
+
+test("a review bot's 👀 past the first hundred reactors still holds ready", async (t) => {
+  const people = Array.from({ length: 100 }, (_, i) => ({ __typename: "User", login: `u${i}` }));
+  const { look } = babysat(t, {
+    reactionGroups: [{ content: "EYES", reactors: { pageInfo: { hasNextPage: true }, nodes: people } }],
+    eyesBots: ["chatgpt-codex-connector[bot]"],
+  });
+  assert.deepEqual(look(NOW).blockers, ["review running: chatgpt-codex-connector"]);
 });
 
 test("a needs-human thread blocks until someone resolves it", async (t) => {
