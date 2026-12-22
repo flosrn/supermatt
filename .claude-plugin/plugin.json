@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "supermatt",
   "displayName": "SuperMatt (flosrn)",
-  "version": "0.23.0-flosrn.1",
+  "version": "0.25.2-flosrn.1",
   "description": "The best of Matt Pocock's Skills, Superpowers, and Compound Engineering. One complete, simple, supercharged SDLC system for your coding agent.",
   "author": {
     "name": "Florian Séran (fork of Leonid Svyatov and Matt Pocock)"

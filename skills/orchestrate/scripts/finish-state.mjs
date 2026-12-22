@@ -15,7 +15,7 @@ const object = (value) => value !== null && typeof value === "object" && !Array.
 const text = (value) => typeof value === "string" && value.trim().length > 0;
 const laneNumber = (value) => /^[1-9][0-9]*$/.test(value);
 const statuses = ["working", "idle", "parked", "interrupted"];
-const issueKey = (value) => typeof value === "string" && (laneNumber(value)
+const issueKey = (value) => typeof value === "string" && (laneNumber(value) || /^[A-Z0-9][A-Z0-9_-]*-\d+$/i.test(value)
   || (!posix.isAbsolute(value) && posix.normalize(value) === value && value !== ".."
     && !value.startsWith("../") && !value.includes("\\") && value.endsWith(".md")));
 const keyLocation = (key) => /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
@@ -81,7 +81,7 @@ function violations(state) {
       continue;
     }
     for (const key of ["issue", "branch"]) {
-      if (key === "issue" && lane[key] !== null && !issueKey(lane[key])) add(`${path}.${key}`, "must be a decimal issue number or a repository-relative Markdown path");
+      if (key === "issue" && lane[key] !== null && !issueKey(lane[key])) add(`${path}.${key}`, "must be a decimal issue number, a Linear identifier, or a repository-relative Markdown path");
       else if (key === "branch" && lane[key] !== null && !text(lane[key])) add(`${path}.${key}`, "must be a non-empty string or null");
       else if (lane.status === "idle" && lane[key] !== null) add(`${path}.${key}`, "must be null when idle");
       else if (key === "issue" && statuses.includes(lane.status) && lane.status !== "idle" && lane.issue === null) {

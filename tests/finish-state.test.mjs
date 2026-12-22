@@ -72,6 +72,7 @@ test("check accepts extra root, lane and wait keys and every lane status", (t) =
   state.lanes["2"] = { issue: null, branch: null, pane: "p3", panes: ["p3"], status: "idle" };
   state.lanes["3"] = { issue: "notes/issue.md", branch: null, pane: "p4", panes: ["p4"], status: "parked", park_reason: "Needs input" };
   state.lanes["4"] = { issue: "127", branch: null, pane: "p5", panes: ["p5"], status: "interrupted", park_reason: null };
+  state.lanes["5"] = { issue: "ENG-42", branch: "fix/eng-42-search", pane: "p6", panes: ["p6"], status: "working" };
   succeeds(run("check", seed(t, state)));
 });
 
@@ -83,7 +84,7 @@ for (const issue of ["x", "0126", "0", "/notes/issue.md", "../issue.md", "..", "
     const invalidBefore = readFileSync(invalid);
     const checked = run("check", invalid);
     fails(checked, 1, ["lanes.1.issue"]);
-    assert.equal(checked.stderr, "lanes.1.issue: must be a decimal issue number or a repository-relative Markdown path\n");
+    assert.equal(checked.stderr, "lanes.1.issue: must be a decimal issue number, a Linear identifier, or a repository-relative Markdown path\n");
     assert.deepEqual(readFileSync(invalid), invalidBefore);
     const file = seed(t);
     const before = readFileSync(file);

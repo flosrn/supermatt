@@ -8,6 +8,7 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 - **Read an issue**: `gh issue view <number> --json title,state,labels,body,comments --jq '.title, .state, ([.labels[].name] | join(", ")), .body, (.comments[] | "--- \(.author.login): \(.body)")'`. Piped, `gh issue view --comments` prints the comments alone, without the body.
 - **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
 - **List children**: the open issues whose `## Parent` section names `<number>`, each with its count of open blockers: `gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --paginate --jq '.[] | select(.body // "" | test("## Parent\\s+#<number>\\b")) | "\(.number) blocked_by=\(.issue_dependencies_summary.blocked_by) \(.title)"'`, plus any sub-issues (`gh api repos/{owner}/{repo}/issues/<number>/sub_issues --paginate --jq '.[] | select(.state == "open") | "\(.number) blocked_by=\(.issue_dependencies_summary.blocked_by) \(.title)"'`).
+- **Resolve blockers**: use the procedure below; missing dependency metadata never means zero.
 - **Comment on an issue**: `gh issue comment <number> --body "..."`
 - **Apply / remove labels**: `gh issue edit <number> --add-label "<name>"` or `--remove-label "<name>"`
 - **Create a missing label**: `--label` / `--add-label` fails on a label the repo doesn't have yet. Create it first with `gh label create "<name>" --force`.
@@ -34,6 +35,18 @@ Create a GitHub issue.
 ## When a skill says "fetch the issue"
 
 Run the **Read an issue** command above.
+
+## Resolving implementation blockers
+
+For every child, read its complete body and inspect any top-level `Blocked by:` line even when native dependencies exist. A valid nonnegative integer `issue_dependencies_summary.blocked_by` is the native count of open blockers: a positive count blocks the child. If the count is absent or invalid, fetch all pages with `gh api --paginate --slurp 'repos/{owner}/{repo}/issues/<number>/dependencies/blocked_by?per_page=100' --jq '[.[][]]'` and inspect each dependency's state. Only `closed` satisfies a dependency; missing or unknown state blocks eligibility.
+
+When native dependencies are known unavailable, use the textual fallback instead. A failed native read alone does not establish unavailability; report it as unknown. Parse every reference in `Blocked by:` and read each issue, including closed issues, with **Read an issue** (use an explicit repository for cross-repository references). Every referenced issue must be confirmed closed. A missing line in a completely read fallback body declares no textual blockers; an empty/malformed line, unresolved reference, unreadable issue, or incomplete response is unknown, never zero. The child is eligible only when both its applicable native blockers and textual blockers are satisfied.
+
+### Attach a spec ticket
+
+Use the existing child issue, including when resuming a partial publication. Read its numeric database ID with `gh api repos/<child-owner>/<child-repo>/issues/<child-number> --jq .id`. List all pages of `gh api --paginate repos/<parent-owner>/<parent-repo>/issues/<parent-number>/sub_issues` and check for that ID. If present, the link is complete. If absent, POST once with `gh api --method POST repos/<parent-owner>/<parent-repo>/issues/<parent-number>/sub_issues -F sub_issue_id=<child-db-id>`. Leave any existing different parent in place. After an uncertain write, read the list again before retrying. If verification fails or GitHub rejects the link, report the child, parent, and error. Keep the child's `## Parent` reference and reuse the child on retry.
+
+API reference: [GitHub issue dependencies](https://docs.github.com/en/rest/issues/issue-dependencies) and [sub-issues](https://docs.github.com/en/rest/issues/sub-issues).
 
 ## Wayfinding operations
 

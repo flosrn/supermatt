@@ -25,7 +25,7 @@ For Cursor, read the current session's authoritative model ID into ACTIVE_MODEL 
 
 OMP sessions use this phase by tier table, with effort passed as OMP thinking, through the OmniRoute gateway. Opus writes and refactors; Sol reviews `light` and `standard` work; Astra reviews `heavy` work, so the review reads the code from another model family.
 
-Pass these exact handles as MODEL: Opus is `omniroute/opus-5.5`, Sol is `omniroute-oai/sol-6.1`, and Astra is `omniroute-oai/astra-6`.
+Pass these exact handles as MODEL: Opus is `omniroute/opus-5.6`, Sol is `omniroute-oai/sol-6.2`, and Astra is `omniroute-oai/astra-6.2`.
 
 | Phase | light | standard | heavy |
 |---|---|---|---|
@@ -65,7 +65,7 @@ Recipient: your coordinator, <your coordinator identity from Setup: the `PROJECT
 Approval scope: <the user's actual delegated actions and restrictions for this phase>.
 Use only `orchestrate`'s delegated commands and model-invoked dependencies. Preserve the called skills' safety and mandatory human-consent gates. Stop and report any action outside this scope; the coordinator cannot supply separate human consent.
 Finish cleanup: <FINISH_MODE or legacy, from coordinator state>. Complete the called skill's resource shutdown before returning evidence. Coordinator-owned finish cleanup covers only worktrees and local branches: return evidence without offering that cleanup, calling `worktree_finish`, or answering its final consent question. In FINISH_MODE, retain shipped issue/repair worktrees and local branches unchanged until the operator's end-of-run choice. Only the coordinator handles temporary spec/non-READY triage removal. This narrower scope takes precedence over a generic safe-action permission to remove a worktree or branch.
-Resources and tracker: <current resource ownership; tracker configuration; for local Markdown, the absolute paths and ownership rules from LOCAL.md>.
+Resources and tracker: <current resource ownership; tracker configuration; for Linear, the project, team, identifier and ownership rules from LINEAR.md; for local Markdown, the absolute paths and ownership rules from LOCAL.md>.
 Prior evidence: <relevant handoffs, decisions, unresolved questions, full findings and QA/review reports with checked commits and retained artifact paths, each earlier round's `results.md` path, plus intervening changes>.
 Evidence directory: <absolute ROUND>. Keep every file you report as evidence here, never under `/tmp` or another temporary directory and never inside the worktree: copy scratch evidence (such as the reports `qa` writes under `mktemp -d`) here before you hand off and report it by its path here. Before handing off, write one `results.md` here, or update the one this round already has, with the commands you ran to check or verify the work, each with its exit code and log path, your verdict, and the paths of the other evidence files here. Run each test or check as `<command> > <this directory>/<name>.log 2>&1; echo "exit=$?"`, then grep that log for its summary lines (for `node --test`: `grep -E '^(ℹ|#) (tests|pass|fail) |^ *(✖|not ok) '`); never pipe the command through `tail`, `head`, or another filter.
 Recovery history: <attempts, outcomes, remaining limits, and shipping record when applicable>.
