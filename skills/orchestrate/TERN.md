@@ -28,9 +28,9 @@ When neither owner nor coordinator can receive a turn, `tern-notify.mjs --pane B
 
 ## Answer an OMP form
 
-An OMP `ask` form takes its keys from the pty, so `HERDR agent send-keys NAME KEY...` answers a worker and `tern send BLOCK keys KEY...` answers any other omp pane, such as a session the user started that `sessions_list` shows `waiting for you`. Both work while the pane's tab is out of sight. Send one or two keys per call, then check the state, never a blind batch.
+An OMP `ask` form takes its keys from the pty, so `HERDR agent send-keys NAME KEY...` answers a worker and `tern send BLOCK keys KEY...` answers any other omp pane, such as a session the user started that `tern-sessions list` shows waiting for its user. Both work while the pane's tab is out of sight. Send one or two keys per call, then check the state, never a blind batch.
 
-1. **Read the form.** For a worker, `HERDR agent read NAME --source visible` shows the tab strip (`›` on the current question, `✓` on an answered one), the Review summary and the bar with its controls; the options of the current question are not in that text. Read the options and their preselected values from the last `ask` tool call's `arguments.html` in the session file: `.result.agent.agent_session.value` for a worker, `transcript` from `sessions_read` for any other omp.
+1. **Read the form.** For a worker, `HERDR agent read NAME --source visible` shows the tab strip (`›` on the current question, `✓` on an answered one), the Review summary and the bar with its controls; the options of the current question are not in that text. Read the options and their preselected values from the last `ask` tool call's `arguments.html` in the session file: `.result.agent.agent_session.value` for a worker, `sessionFile` from `tern-sessions list --json` for any other omp.
 2. **Choose the answer** as [ANSWER.md](ANSWER.md#answer-a-dialog) says.
 3. **Send the keys.** The highlight starts on the first option, not on the preselected one.
    - ↑ and ↓ move the highlight. Space checks or unchecks the highlighted checkbox.
